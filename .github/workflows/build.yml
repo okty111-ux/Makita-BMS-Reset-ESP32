@@ -1,0 +1,68 @@
+name: Kompilacja i wydanie
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Numer wersji (np. 1.0.0) - tworzy wydanie z plikami .bin"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Cache PlatformIO
+        uses: actions/cache@v4
+        with:
+          path: ~/.platformio
+          key: pio-${{ hashFiles('platformio.ini') }}
+
+      - name: Instalacja PlatformIO
+        run: pip install --upgrade platformio "esptool<5"
+
+      - name: Kompilacja
+        run: pio run -e d1_mini32
+
+      - name: Scalenie w jeden plik (flash od 0x0)
+        run: |
+          B=.pio/build/d1_mini32
+          FW=~/.platformio/packages/framework-arduinoespressif32
+          BOOTAPP=$(find $FW -name boot_app0.bin | head -n1)
+          mkdir -p out
+          cp $B/firmware.bin out/makita-bms-reset-app.bin
+          python -m esptool --chip esp32 merge_bin -o out/makita-bms-reset-full.bin \
+            --flash_mode dio --flash_freq 40m --flash_size 4MB \
+            0x1000 $B/bootloader.bin \
+            0x8000 $B/partitions.bin \
+            0xe000 "$BOOTAPP" \
+            0x10000 $B/firmware.bin
+          ls -la out
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: makita-bms-reset-firmware
+          path: out/*.bin
+
+      - name: Wydanie
+        if: github.event_name == 'workflow_dispatch' && inputs.version != ''
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ inputs.version }}
+          name: Makita BMS Reset v${{ inputs.version }}
+          files: out/*.bin
+          body: |
+            - `makita-bms-reset-full.bin` – pierwsze wgranie, adres **0x0**
+            - `makita-bms-reset-app.bin` – aktualizacja samej aplikacji, adres **0x10000**
