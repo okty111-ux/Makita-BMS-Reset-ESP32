@@ -2,7 +2,7 @@
 /*
   Reseter BMS Makita LXT (BL1830 / BL1830B) wbudowany w ladowarke
   Plytka: ESP32 D1 Mini (ESP32-WROOM-32)
-  Biblioteka: OneWire (Paul Stoffregen) - Menedzer bibliotek Arduino IDE
+  Bez zewnetrznych bibliotek - obsluga 1-Wire wbudowana (klasa MiniOneWire).
 
   Protokol na podstawie projektu Open Battery Information (mnh-jansson).
 
@@ -23,7 +23,7 @@
   przygotowal Okty
 */
 
-#include <OneWire.h>
+#include "driver/gpio.h"
 #include "esp_sleep.h"
 #include "driver/rtc_io.h"
 
@@ -48,7 +48,54 @@ const uint16_t MIN_CELL_MV = 3000;   // ponizej - nie kasujemy (ogniwo zbyt rozl
 const uint16_t MAX_CELL_MV = 4250;   // powyzej - podejrzany odczyt
 const uint16_t MAX_DIFF_MV = 100;    // max roznica miedzy ogniwami
 
-OneWire ow(PIN_OW);
+// ---------- WBUDOWANE 1-WIRE (standardowe czasy Dallas) ----------
+class MiniOneWire {
+  gpio_num_t pin;
+  portMUX_TYPE mux = portMUX_INITIALIZER_UNLOCKED;
+  inline void low()  { gpio_set_level(pin, 0); }
+  inline void rel()  { gpio_set_level(pin, 1); }   // open-drain: 1 = zwolnij linie
+  inline int  get()  { return gpio_get_level(pin); }
+public:
+  explicit MiniOneWire(uint8_t p) : pin((gpio_num_t)p) {}
+  void begin() {
+    gpio_reset_pin(pin);
+    gpio_set_direction(pin, GPIO_MODE_INPUT_OUTPUT_OD);
+    gpio_set_pull_mode(pin, GPIO_FLOATING);         // podciaganie zewnetrzne 4,7k/10k
+    rel();
+  }
+  // zwraca 1, gdy urzadzenie odpowiedzialo impulsem obecnosci
+  uint8_t reset() {
+    rel();
+    for (int i = 0; i < 125 && !get(); i++) delayMicroseconds(2);
+    if (!get()) return 0;                            // linia zwarta do masy
+    low(); delayMicroseconds(480);
+    portENTER_CRITICAL(&mux);
+    rel(); delayMicroseconds(70);
+    uint8_t r = !get();
+    portEXIT_CRITICAL(&mux);
+    delayMicroseconds(410);
+    return r;
+  }
+  void writeBit(uint8_t b) {
+    portENTER_CRITICAL(&mux);
+    if (b) { low(); delayMicroseconds(6);  rel(); delayMicroseconds(64); }
+    else   { low(); delayMicroseconds(60); rel(); delayMicroseconds(10); }
+    portEXIT_CRITICAL(&mux);
+  }
+  uint8_t readBit() {
+    portENTER_CRITICAL(&mux);
+    low(); delayMicroseconds(3);
+    rel(); delayMicroseconds(10);
+    uint8_t r = get();
+    portEXIT_CRITICAL(&mux);
+    delayMicroseconds(53);
+    return r;
+  }
+  void write(uint8_t v) { for (uint8_t i = 0; i < 8; i++) writeBit((v >> i) & 1); }
+  uint8_t read() { uint8_t v = 0; for (uint8_t i = 0; i < 8; i++) if (readBit()) v |= 1 << i; return v; }
+};
+
+MiniOneWire ow(PIN_OW);
 
 enum BmsType { BMS_NONE, BMS_STD, BMS_F0513 };
 
@@ -235,6 +282,7 @@ void goSleep() {
 
 void setup() {
   Serial.begin(115200);
+  ow.begin();
   pinMode(PIN_RELAY, OUTPUT);
   digitalWrite(PIN_RELAY, RELAY_OFF);
   pinMode(PIN_EN, OUTPUT);
