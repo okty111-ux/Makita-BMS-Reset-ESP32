@@ -264,60 +264,6 @@ static void showResult(Result code) {
   leds(0, 0);
 }
 
-// ---------- GLOWNA PROCEDURA ----------
-static Battery lastBat;
-static Result  lastRes = RES_NO_COMM;
-static bool    lastValid = false;
-
-static Result runProcedure(bool doReset) {
-  Serial.println(doReset ? "\n=== KASOWANIE BLEDU ===" : "\n=== DIAGNOZA ===");
-  snPaused = true;                     // nie podsluchuj wlasnej transmisji
-  digitalWrite(PIN_RELAY, RELAY_ON);   // przejmij DATA i ENABLE od ladowarki
-  delay(300);
-
-  Battery b;
-  Result res;
-  if (!readMsg(b)) {
-    uint8_t b1, b2;
-    if (f0513Model(&b1, &b2)) {
-      Serial.printf("Starszy BMS F0513, model BL%X%02X - tylko odczyt\n", b2, b1);
-      res = RES_F0513;
-    } else {
-      Serial.println("Brak odpowiedzi z baterii");
-      res = RES_NO_COMM;
-    }
-  } else {
-    readLive(b);
-    printBattery(b);
-    if (!healthOk(b)) {
-      Serial.println("Ogniwa/temperatura poza zakresem - nic nie kasuje");
-      res = RES_BAD_HEALTH;
-    } else if (!doReset) {
-      res = b.bmsError ? RES_BMS_ERROR : (b.lockCauses ? RES_CHARGER_LOCK : RES_OK);
-    } else if (b.bmsError) {
-      resetBmsError();
-      readMsg(b);
-      Serial.printf("Po kasowaniu: blad BMS %s\n", b.bmsError ? "NADAL JEST" : "skasowany");
-      if (b.bmsError) res = RES_NO_COMM;
-      else res = b.lockCauses ? RES_CHARGER_LOCK : RES_RESET_OK;
-    } else {
-      Serial.println("Brak bledu BMS do skasowania");
-      res = b.lockCauses ? RES_CHARGER_LOCK : RES_OK;
-    }
-    if (res == RES_CHARGER_LOCK)
-      Serial.println("Blokada ladowarki w ramce - ten reseter jej nie zdejmuje");
-  }
-
-  digitalWrite(PIN_EN, LOW);
-  delay(100);
-  digitalWrite(PIN_RELAY, RELAY_OFF);  // oddaj linie ladowarce
-  delay(50);
-  snHead = snTail; snCur.len = 0; snBits = 0; snByte = 0; snPaused = false;
-  Serial.println("=== KONIEC - jesli ladowarka nie ruszy, wyjmij i wloz baterie ===");
-  lastBat = b; lastRes = res; lastValid = true;
-  return res;
-}
-
 // ---------- PODSLUCH 1-WIRE (tylko nasluch, nic nie nadaje) ----------
 static volatile uint32_t snBuf[512];          // dlugosci impulsow niskich w us
 static volatile uint16_t snHead = 0, snTail = 0;
@@ -398,6 +344,60 @@ static String jsonSniff() {
     s += "],\"t1\":" + String(snLive.t1, 1) + ",\"t2\":" + String(snLive.t2, 1);
   }
   return s + "}";
+}
+
+// ---------- GLOWNA PROCEDURA ----------
+static Battery lastBat;
+static Result  lastRes = RES_NO_COMM;
+static bool    lastValid = false;
+
+static Result runProcedure(bool doReset) {
+  Serial.println(doReset ? "\n=== KASOWANIE BLEDU ===" : "\n=== DIAGNOZA ===");
+  snPaused = true;                     // nie podsluchuj wlasnej transmisji
+  digitalWrite(PIN_RELAY, RELAY_ON);   // przejmij DATA i ENABLE od ladowarki
+  delay(300);
+
+  Battery b;
+  Result res;
+  if (!readMsg(b)) {
+    uint8_t b1, b2;
+    if (f0513Model(&b1, &b2)) {
+      Serial.printf("Starszy BMS F0513, model BL%X%02X - tylko odczyt\n", b2, b1);
+      res = RES_F0513;
+    } else {
+      Serial.println("Brak odpowiedzi z baterii");
+      res = RES_NO_COMM;
+    }
+  } else {
+    readLive(b);
+    printBattery(b);
+    if (!healthOk(b)) {
+      Serial.println("Ogniwa/temperatura poza zakresem - nic nie kasuje");
+      res = RES_BAD_HEALTH;
+    } else if (!doReset) {
+      res = b.bmsError ? RES_BMS_ERROR : (b.lockCauses ? RES_CHARGER_LOCK : RES_OK);
+    } else if (b.bmsError) {
+      resetBmsError();
+      readMsg(b);
+      Serial.printf("Po kasowaniu: blad BMS %s\n", b.bmsError ? "NADAL JEST" : "skasowany");
+      if (b.bmsError) res = RES_NO_COMM;
+      else res = b.lockCauses ? RES_CHARGER_LOCK : RES_RESET_OK;
+    } else {
+      Serial.println("Brak bledu BMS do skasowania");
+      res = b.lockCauses ? RES_CHARGER_LOCK : RES_OK;
+    }
+    if (res == RES_CHARGER_LOCK)
+      Serial.println("Blokada ladowarki w ramce - ten reseter jej nie zdejmuje");
+  }
+
+  digitalWrite(PIN_EN, LOW);
+  delay(100);
+  digitalWrite(PIN_RELAY, RELAY_OFF);  // oddaj linie ladowarce
+  delay(50);
+  snHead = snTail; snCur.len = 0; snBits = 0; snByte = 0; snPaused = false;
+  Serial.println("=== KONIEC - jesli ladowarka nie ruszy, wyjmij i wloz baterie ===");
+  lastBat = b; lastRes = res; lastValid = true;
+  return res;
 }
 
 // ---------- WIFI (dlugie przytrzymanie przycisku) ----------
