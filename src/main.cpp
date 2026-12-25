@@ -13,7 +13,9 @@
     - po wlozeniu baterii: DIAGNOZA (tylko odczyt)
     - krotkie wcisniecie przycisku: KASOWANIE bledu BMS (tylko przy dobrych ogniwach i temperaturze)
     - przytrzymanie przycisku 2 s (obie diody sie zapala): WiFi "Makita-Reset", strona 192.168.4.1
-      (odczyt i kasowanie z telefonu); WiFi gasnie po 5 min bez uzycia lub po wcisnieciu przycisku
+      (odczyt i kasowanie z telefonu, podglad transmisji ladowarka<->bateria);
+      WiFi gasnie po 5 min bez uzycia lub po wcisnieciu przycisku
+    - ALWAYS_ON (zasilanie z ladowarki): WiFi i podsluch stale, przycisk = kasowanie
     - potem przekaznik oddaje linie ladowarce, ESP32 zasypia
 
   Diody (5 s):
@@ -47,6 +49,16 @@
 
 // Diagnoza po wlozeniu baterii. Jesli ladowarka po niej zglasza blad - ustaw false.
 #define AUTO_DIAG   true
+
+// PODSLUCH transmisji bateria <-> ladowarka (wejscie IO34 przez dzielnik 22k/33k z DATA baterii).
+// Dziala, gdy ESP32 nie spi: w trybie WiFi albo stale przy ALWAYS_ON.
+#define PIN_SNIFF   34
+// ALWAYS_ON true = ESP32 zasilany stale z ladowarki: nie zasypia, WiFi stale wlaczone,
+// podsluch caly czas. Przy zasilaniu z baterii zostaw false.
+#define ALWAYS_ON   false
+// Granica dlugosci impulsu niskiego: krocej = bit 1, dluzej = bit 0 (do kalibracji, patrz /api/sniff)
+#define SNIFF_BIT_THRESHOLD_US  35
+#define SNIFF_RESET_US          400
 
 // ---------- PROGI BEZPIECZENSTWA ----------
 const uint16_t MIN_CELL_MV = 3000;   // ponizej - nie kasujemy (ogniwo zbyt rozladowane)
@@ -259,6 +271,7 @@ static bool    lastValid = false;
 
 static Result runProcedure(bool doReset) {
   Serial.println(doReset ? "\n=== KASOWANIE BLEDU ===" : "\n=== DIAGNOZA ===");
+  snPaused = true;                     // nie podsluchuj wlasnej transmisji
   digitalWrite(PIN_RELAY, RELAY_ON);   // przejmij DATA i ENABLE od ladowarki
   delay(300);
 
@@ -298,9 +311,93 @@ static Result runProcedure(bool doReset) {
   digitalWrite(PIN_EN, LOW);
   delay(100);
   digitalWrite(PIN_RELAY, RELAY_OFF);  // oddaj linie ladowarce
+  delay(50);
+  snHead = snTail; snCur.len = 0; snBits = 0; snByte = 0; snPaused = false;
   Serial.println("=== KONIEC - jesli ladowarka nie ruszy, wyjmij i wloz baterie ===");
   lastBat = b; lastRes = res; lastValid = true;
   return res;
+}
+
+// ---------- PODSLUCH 1-WIRE (tylko nasluch, nic nie nadaje) ----------
+static volatile uint32_t snBuf[512];          // dlugosci impulsow niskich w us
+static volatile uint16_t snHead = 0, snTail = 0;
+static volatile int64_t  snFall = 0;
+static volatile bool     snPaused = false;
+
+static void IRAM_ATTR snIsr() {
+  int64_t t = esp_timer_get_time();
+  if (!gpio_get_level((gpio_num_t)PIN_SNIFF)) { snFall = t; return; }
+  if (snPaused || !snFall) return;
+  uint16_t n = (snHead + 1) & 511;
+  if (n != snTail) { snBuf[snHead] = (uint32_t)(t - snFall); snHead = n; }
+}
+
+struct SniffFrame { uint8_t data[48]; uint8_t len; uint32_t ms; };
+static SniffFrame snFrames[16];
+static uint8_t    snFrameIdx = 0, snFrameCount = 0;
+static SniffFrame snCur;
+static uint8_t    snBits = 0, snByte = 0;
+static uint32_t   snMinW = 0xFFFFFFFF, snMaxW = 0;     // do kalibracji progu
+static Battery    snLive;                              // ostatnie dane z odczytu D7 przez ladowarke
+static bool       snLiveValid = false;
+static uint32_t   snLiveMs = 0;
+
+static void snFinishFrame() {
+  if (snCur.len == 0) return;
+  snCur.ms = millis();
+  // ladowarka czytala dane biezace (CC D7 ..): po 5 bajtach komendy 29 bajtow danych
+  if (snCur.len >= 5 + 18 && snCur.data[0] == 0xCC && snCur.data[1] == 0xD7) {
+    const uint8_t *p = snCur.data + 5;
+    snLive.packMv = le16(p, 0);
+    for (uint8_t i = 0; i < 5; i++) snLive.cellMv[i] = le16(p, 2 + 2 * i);
+    snLive.t1 = le16(p, 14) / 10.0f - 273.15f;
+    snLive.t2 = le16(p, 16) / 10.0f - 273.15f;
+    snLiveValid = true; snLiveMs = millis();
+  }
+  snFrames[snFrameIdx] = snCur;
+  snFrameIdx = (snFrameIdx + 1) & 15;
+  if (snFrameCount < 16) snFrameCount++;
+  snCur.len = 0; snBits = 0; snByte = 0;
+}
+
+static void sniffBegin() {
+  pinMode(PIN_SNIFF, INPUT);                    // IO34: tylko wejscie, bez podciagania
+  attachInterrupt(digitalPinToInterrupt(PIN_SNIFF), snIsr, CHANGE);
+}
+
+static void sniffPoll() {
+  while (snTail != snHead) {
+    uint32_t w = snBuf[snTail];
+    snTail = (snTail + 1) & 511;
+    if (w >= SNIFF_RESET_US) { snFinishFrame(); continue; }
+    if (w < snMinW) snMinW = w;
+    if (w > snMaxW) snMaxW = w;
+    uint8_t bit = (w < SNIFF_BIT_THRESHOLD_US) ? 1 : 0;
+    snByte |= bit << snBits;
+    if (++snBits == 8) {
+      if (snCur.len < sizeof(snCur.data)) snCur.data[snCur.len++] = snByte;
+      snBits = 0; snByte = 0;
+    }
+  }
+}
+
+static String jsonSniff() {
+  String s = "{\"frames\":[";
+  for (uint8_t k = 0; k < snFrameCount; k++) {
+    const SniffFrame &f = snFrames[(snFrameIdx + 16 - snFrameCount + k) & 15];
+    if (k) s += ",";
+    s += "{\"age\":" + String((millis() - f.ms) / 1000) + ",\"hex\":\"";
+    char h[4];
+    for (uint8_t i = 0; i < f.len; i++) { snprintf(h, 4, "%02X ", f.data[i]); s += h; }
+    s += "\"}";
+  }
+  s += "],\"minW\":" + String(snMinW == 0xFFFFFFFF ? 0 : snMinW) + ",\"maxW\":" + String(snMaxW);
+  if (snLiveValid) {
+    s += ",\"liveAge\":" + String((millis() - snLiveMs) / 1000) + ",\"pack\":" + String(snLive.packMv) + ",\"cells\":[";
+    for (uint8_t i = 0; i < 5; i++) { if (i) s += ","; s += String(snLive.cellMv[i]); }
+    s += "],\"t1\":" + String(snLive.t1, 1) + ",\"t2\":" + String(snLive.t2, 1);
+  }
+  return s + "}";
 }
 
 // ---------- WIFI (dlugie przytrzymanie przycisku) ----------
@@ -369,6 +466,8 @@ button.red{background:#c62828}button:disabled{opacity:.5}small{color:#999}</styl
 <button id="rd" onclick="act('read')">Odczytaj</button>
 <button id="rs" class="red" onclick="if(confirm('Skasować błąd BMS? Tylko przy dobrych ogniwach.'))act('reset')">Kasuj błąd BMS</button>
 <p><small>Odczyt trwa kilka sekund. Po kasowaniu wyjmij i włóż baterię do ładowarki.</small></p>
+<div class="card"><b>Podgląd: ładowarka ↔ bateria</b><div id="snl"><small>Brak odczytu danych przez ładowarkę</small></div>
+<div id="snf" style="font-family:monospace;font-size:12px;word-break:break-all;margin-top:8px"></div><small id="snw"></small></div>
 <script>
 const cls={0:'ok',4:'ok',6:'warn',5:'warn',3:'warn',1:'bad',2:'bad'};
 function $(i){return document.getElementById(i)}
@@ -387,6 +486,11 @@ d.cells.forEach((v,i)=>{const p=Math.max(0,Math.min(100,(v-3000)/12));
 h+=`<div class="cell"><span>${i+1}</span><div class="bar"><i style="width:${p}%;background:${v<3000?'#ef5350':'#4caf50'}"></i></div><span>${(v/1000).toFixed(3)} V</span></div>`});
 h+=`<small>Różnica ogniw: ${mx-mn} mV</small>`}$('cells').innerHTML=h}
 fetch('/api/last').then(r=>r.json()).then(d=>{if(d.valid)show(d)});
+async function sniff(){try{const d=await(await fetch('/api/sniff')).json();
+if(d.cells){$('snl').innerHTML=`<small>${d.liveAge} s temu</small><br>${(d.pack/1000).toFixed(2)} V · `+d.cells.map(v=>(v/1000).toFixed(3)).join(' / ')+` V<br>${d.t1} / ${d.t2} °C`}
+$('snf').innerHTML=d.frames.slice().reverse().map(f=>`<div>[${f.age}s] ${f.hex}</div>`).join('')||'<small>Brak transmisji</small>';
+$('snw').textContent=`impulsy: ${d.minW}–${d.maxW} µs`}catch(e){}}
+setInterval(sniff,2000);sniff();
 </script></body></html>)HTML";
 
 static void wifiMode() {
@@ -399,18 +503,21 @@ static void wifiMode() {
     runProcedure(false); lastUse = millis();
     server.send(200, "application/json", jsonBattery());
   });
+  server.on("/api/sniff", []() { lastUse = millis(); server.send(200, "application/json", jsonSniff()); });
   server.on("/api/reset", HTTP_POST, []() {
     runProcedure(true); lastUse = millis();
     server.send(200, "application/json", jsonBattery());
   });
   server.begin();
   lastUse = millis();
-  while (millis() - lastUse < WIFI_IDLE_MS) {
+  while (ALWAYS_ON || millis() - lastUse < WIFI_IDLE_MS) {
     server.handleClient();
+    sniffPoll();
     leds(((millis() / 100) % 20) == 0, 0);            // zielone mrugniecie co 2 s = WiFi wlaczone
-    if (digitalRead(PIN_BUTTON) == LOW) {               // przycisk = wylacz WiFi
+    if (digitalRead(PIN_BUTTON) == LOW) {               // przycisk: ALWAYS_ON = kasowanie, inaczej wylacz WiFi
       while (digitalRead(PIN_BUTTON) == LOW) delay(10);
-      break;
+      if (!ALWAYS_ON) break;
+      showResult(runProcedure(true));
     }
     delay(2);
   }
@@ -441,6 +548,13 @@ void setup() {
   pinMode(PIN_LED_G, OUTPUT);
   pinMode(PIN_LED_R, OUTPUT);
   mw.begin();
+  sniffBegin();
+
+  if (ALWAYS_ON) {                                      // zasilanie stale z ladowarki
+    leds(1, 1); delay(300); leds(0, 0);
+    Serial.println("Reseter BMS Makita - tryb staly (WiFi + podsluch)");
+    wifiMode();                                         // nie wraca
+  }
 
   if (esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_EXT0) {
     unsigned long t0 = millis();
