@@ -26,6 +26,17 @@ Pełny schemat w A3: [docs/schemat_reseter_makita.pdf](docs/schemat_reseter_maki
 Przy włączonym WiFi ESP32 pobiera ok. 100–150 mA, więc stabilizator 7805 grzeje się
 (ok. 2 W przy 20 V z baterii) – daj mu mały radiator albo użyj przetwornicy MP1584.
 
+## Podgląd transmisji ładowarka ↔ bateria
+
+Wejście IO34 (dzielnik R9 22 kΩ / R10 33 kΩ z linii DATA baterii) tylko słucha – przekaźnik
+w spoczynku, ładowarka działa fabrycznie. Na stronie WiFi widać ostatnie ramki (hex) i dane,
+które ładowarka odczytała z baterii (napięcia ogniw, temperatury).
+
+- Działa, gdy ESP32 nie śpi: w trybie WiFi albo stale przy `ALWAYS_ON true`
+  (ESP32 zasilany na stałe z ładowarki).
+- Próg rozróżniania bitów `SNIFF_BIT_THRESHOLD_US` (35 µs) może wymagać dopasowania –
+  strona pokazuje zakres zmierzonych impulsów.
+
 ## Diody (5 s)
 
 | Sygnał | Znaczenie |
