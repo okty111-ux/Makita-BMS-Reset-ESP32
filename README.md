@@ -12,18 +12,23 @@ Pełny schemat w A3: [docs/schemat_reseter_makita.pdf](docs/schemat_reseter_maki
 - Normalnie przekaźnik K1 jest w spoczynku i ładowarka rozmawia z baterią jak fabrycznie.
 - **Po włożeniu baterii** ESP32 robi diagnozę (tylko odczyt): rozpoznaje typ BMS i sprawdza napięcia ogniw.
 - **Po naciśnięciu przycisku** ESP32 kasuje błędy BMS, ale tylko gdy ogniwa są w porządku
-  (każde 3,0–4,25 V, różnica ≤ 0,1 V).
+  (każde 3,0–4,25 V, różnica ≤ 0,1 V, temperatura −10…60 °C).
 - Potem przekaźnik oddaje linie ładowarce, a ESP32 przechodzi w głęboki sen.
 
-## Diody
+## Diody (5 s)
 
 | Sygnał | Znaczenie |
 |---|---|
-| zielona świeci 5 s | błędy skasowane |
-| zielona miga | diagnoza: ogniwa OK, nic nie zmieniano |
-| czerwona świeci | ogniwa poza zakresem, nic nie skasowano |
-| czerwona miga | brak komunikacji z baterią |
+| zielona świeci | błąd BMS skasowany |
+| zielona miga | bateria OK, nie zablokowana |
+| czerwona miga wolno | błąd BMS (blokada) – wciśnij przycisk, żeby skasować |
+| czerwona świeci | ogniwa lub temperatura poza zakresem – nic nie kasuje |
+| obie świecą | blokada ładowarki w ramce (nybble 34 / sumy kontrolne) – ten reseter jej nie zdejmuje |
+| czerwona miga szybko | brak komunikacji z baterią |
 | zielona/czerwona na zmianę | starszy BMS F0513 – tylko odczyt |
+
+W monitorze portu (115200) widać: datę produkcji, liczbę cykli, kod statusu, stan blokady,
+napięcia ogniw i dwie temperatury.
 
 ## Kompilacja
 
@@ -46,8 +51,11 @@ albo Arduino IDE (płytka „ESP32 Dev Module”, biblioteka OneWire) – skopiu
 
 ## Uwagi
 
-- Komendy protokołu na podstawie projektu
-  [Open Battery Information](https://github.com/mnh-jansson/open-battery-information).
+- Komendy i czasy 1-Wire Makity na podstawie
+  [Open Battery Information](https://github.com/mnh-jansson/open-battery-information) (MIT).
+- Opis pól ramki (blokada, cykle, temperatury) według
+  [PocketOBI](https://github.com/TheRepairforge/PocketOBI) i
+  [makita-battery-tools](https://github.com/drakosha/makita-battery-tools).
 - Kasowanie błędów nie naprawia uszkodzonych ogniw. Baterię, która zablokowała się po przegrzaniu
   lub głębokim rozładowaniu, najpierw sprawdź.
 - Wewnątrz ładowarki jest 230 V – pracuj tylko przy odłączonej ładowarce.

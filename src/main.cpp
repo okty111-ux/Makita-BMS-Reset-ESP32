@@ -1,24 +1,28 @@
 #include <Arduino.h>
 /*
   Reseter BMS Makita LXT (BL1830 / BL1830B) wbudowany w ladowarke
-  Plytka: ESP32 D1 Mini (ESP32-WROOM-32)
-  Bez zewnetrznych bibliotek - obsluga 1-Wire wbudowana (klasa MiniOneWire).
+  Plytka: ESP32 D1 Mini (ESP32-WROOM-32) - w Arduino IDE "ESP32 Dev Module"
+  Bez zewnetrznych bibliotek.
 
-  Protokol na podstawie projektu Open Battery Information (mnh-jansson).
+  Protokol i mapa ramki na podstawie projektow spolecznosci:
+    - Open Battery Information (Martin Jansson, MIT) - komendy, czasy 1-Wire Makity
+    - PocketOBI (TheRepairForge), drakosha/makita-battery-tools - opis pol ramki
 
   Dzialanie:
-    - normalnie przekaznik jest w spoczynku -> ladowarka rozmawia z bateria jak fabrycznie
-    - przycisk -> przekaznik przelacza linie DATA i ENABLE baterii na ESP32
-    - ESP32 rozpoznaje typ BMS, czyta napiecia ogniw, sprawdza je
-    - jesli ogniwa OK -> kasuje bledy BMS
-    - przekaznik wraca, ladowarka znow ma baterie
+    - normalnie przekaznik w spoczynku -> ladowarka rozmawia z bateria jak fabrycznie
+    - po wlozeniu baterii: DIAGNOZA (tylko odczyt)
+    - przycisk: KASOWANIE bledu BMS (tylko przy dobrych ogniwach i temperaturze)
+    - potem przekaznik oddaje linie ladowarce, ESP32 zasypia
 
-  Diody:
-    zielona swieci 5 s          -> bledy skasowane
-    czerwona swieci 5 s         -> ogniwa poza zakresem, NIC nie skasowano
-    czerwona miga               -> brak komunikacji z bateria
-    zielona miga                -> (diagnoza po wlozeniu) ogniwa OK, nic nie zmieniano
-    zielona/czerwona na zmiane  -> starszy BMS (F0513): odczyt OK, reset nieobslugiwany
+  Diody (5 s):
+    zielona swieci              -> blad BMS skasowany
+    zielona miga                -> bateria OK, nie zablokowana
+    czerwona miga wolno         -> blad BMS (blokada) - wcisnij przycisk, zeby skasowac
+    czerwona swieci             -> ogniwa / temperatura poza zakresem - NIC nie kasuje
+    obie swieca                 -> blokada ladowarki w ramce (nybble 34 / sumy kontrolne)
+                                   tego ten reseter NIE zdejmuje (wymaga zapisu ramki)
+    czerwona miga szybko        -> brak komunikacji z bateria
+    zielona/czerwona na zmiane  -> starszy BMS (F0513) - tylko odczyt
 
   przygotowal Okty
 */
@@ -28,196 +32,218 @@
 #include "driver/rtc_io.h"
 
 // ---------- PINY (ESP32 D1 Mini) ----------
-#define PIN_OW      16   // linia 1-Wire (DATA) -> przez konwerter poziomow do baterii
-#define PIN_EN      17   // ENABLE baterii      -> przez konwerter poziomow
-#define PIN_RELAY   26   // sterowanie przekaznikiem (przez tranzystor)
+#define PIN_OW      16   // DATA baterii (przez BSS138/BS170)
+#define PIN_EN      17   // ENABLE baterii (przez BSS138/BS170)
+#define PIN_RELAY   26   // przekaznik (przez BC547)
 #define PIN_BUTTON  27   // przycisk do GND
 #define PIN_LED_G   32
 #define PIN_LED_R   33
 
-// Jesli uzywasz gotowego modulu przekaznika sterowanego stanem niskim, zamien na LOW
+// Gotowy modul przekaznika sterowany stanem niskim -> zmien na LOW
 #define RELAY_ON    HIGH
 #define RELAY_OFF   (!RELAY_ON)
 
-// Automatyczna diagnoza po wlozeniu baterii (tylko odczyt, nic nie kasuje).
-// Jesli ladowarka po diagnozie zglasza blad - ustaw false.
+// Diagnoza po wlozeniu baterii. Jesli ladowarka po niej zglasza blad - ustaw false.
 #define AUTO_DIAG   true
 
 // ---------- PROGI BEZPIECZENSTWA ----------
 const uint16_t MIN_CELL_MV = 3000;   // ponizej - nie kasujemy (ogniwo zbyt rozladowane)
 const uint16_t MAX_CELL_MV = 4250;   // powyzej - podejrzany odczyt
 const uint16_t MAX_DIFF_MV = 100;    // max roznica miedzy ogniwami
+const float    MIN_TEMP_C  = -10.0;  // temperatura poza zakresem = nie kasujemy
+const float    MAX_TEMP_C  = 60.0;
 
-// ---------- WBUDOWANE 1-WIRE (standardowe czasy Dallas) ----------
-class MiniOneWire {
+// ---------- 1-WIRE W WERSJI MAKITY (czasy wg Open Battery Information) ----------
+class MakitaWire {
   gpio_num_t pin;
   portMUX_TYPE mux = portMUX_INITIALIZER_UNLOCKED;
-  inline void low()  { gpio_set_level(pin, 0); }
-  inline void rel()  { gpio_set_level(pin, 1); }   // open-drain: 1 = zwolnij linie
-  inline int  get()  { return gpio_get_level(pin); }
+  inline void low() { gpio_set_level(pin, 0); }
+  inline void rel() { gpio_set_level(pin, 1); }   // open-drain: 1 = zwolnij linie
+  inline int  get() { return gpio_get_level(pin); }
 public:
-  explicit MiniOneWire(uint8_t p) : pin((gpio_num_t)p) {}
+  explicit MakitaWire(uint8_t p) : pin((gpio_num_t)p) {}
   void begin() {
     gpio_reset_pin(pin);
     gpio_set_direction(pin, GPIO_MODE_INPUT_OUTPUT_OD);
-    gpio_set_pull_mode(pin, GPIO_FLOATING);         // podciaganie zewnetrzne 4,7k/10k
+    gpio_set_pull_mode(pin, GPIO_FLOATING);         // podciaganie zewnetrzne
     rel();
   }
-  // zwraca 1, gdy urzadzenie odpowiedzialo impulsem obecnosci
-  uint8_t reset() {
+  // BMS Makity NIE daje standardowego impulsu obecnosci - wynik tylko informacyjny
+  void reset() {
     rel();
     for (int i = 0; i < 125 && !get(); i++) delayMicroseconds(2);
-    if (!get()) return 0;                            // linia zwarta do masy
-    low(); delayMicroseconds(480);
-    portENTER_CRITICAL(&mux);
+    low(); delayMicroseconds(750);                  // Makita: 750 us (standard 480)
     rel(); delayMicroseconds(70);
-    uint8_t r = !get();
-    portEXIT_CRITICAL(&mux);
     delayMicroseconds(410);
-    return r;
   }
   void writeBit(uint8_t b) {
     portENTER_CRITICAL(&mux);
-    if (b) { low(); delayMicroseconds(6);  rel(); delayMicroseconds(64); }
-    else   { low(); delayMicroseconds(60); rel(); delayMicroseconds(10); }
+    if (b) { low(); delayMicroseconds(12);  rel(); }
+    else   { low(); delayMicroseconds(100); rel(); }
     portEXIT_CRITICAL(&mux);
+    delayMicroseconds(b ? 120 : 30);
   }
   uint8_t readBit() {
     portENTER_CRITICAL(&mux);
-    low(); delayMicroseconds(3);
+    low(); delayMicroseconds(10);
     rel(); delayMicroseconds(10);
     uint8_t r = get();
     portEXIT_CRITICAL(&mux);
     delayMicroseconds(53);
     return r;
   }
-  void write(uint8_t v) { for (uint8_t i = 0; i < 8; i++) writeBit((v >> i) & 1); }
-  uint8_t read() { uint8_t v = 0; for (uint8_t i = 0; i < 8; i++) if (readBit()) v |= 1 << i; return v; }
+  void write(uint8_t v) { delayMicroseconds(90); for (uint8_t i = 0; i < 8; i++) writeBit((v >> i) & 1); }
+  uint8_t read() { delayMicroseconds(90); uint8_t v = 0; for (uint8_t i = 0; i < 8; i++) if (readBit()) v |= 1 << i; return v; }
 };
 
-MiniOneWire ow(PIN_OW);
+MakitaWire mw(PIN_OW);
 
-enum BmsType { BMS_NONE, BMS_STD, BMS_F0513 };
-
-// ---------- NISKI POZIOM (timingi jak w ArduinoOBI) ----------
-
-static bool allSame(const uint8_t *b, uint8_t n, uint8_t v) {
-  for (uint8_t i = 0; i < n; i++) if (b[i] != v) return false;
-  return true;
-}
-
-// Komendy z prefiksem 0x33: reset, 0x33, odczyt 8 bajtow ROM, komenda, odpowiedz
-bool cmd33(const uint8_t *cmd, uint8_t len, uint8_t *rom, uint8_t *rsp, uint8_t rspLen) {
-  if (!ow.reset()) return false;
-  delayMicroseconds(400);
-  ow.write(0x33);
-  for (uint8_t i = 0; i < 8; i++) { delayMicroseconds(90); rom[i] = ow.read(); }
-  for (uint8_t i = 0; i < len; i++) { delayMicroseconds(90); ow.write(cmd[i]); }
-  for (uint8_t i = 0; i < rspLen; i++) { delayMicroseconds(90); rsp[i] = ow.read(); }
-  return true;
-}
-
-// Komendy z prefiksem 0xCC (skip ROM)
-bool cmdCC(const uint8_t *cmd, uint8_t len, uint8_t *rsp, uint8_t rspLen) {
-  if (!ow.reset()) return false;
-  delayMicroseconds(400);
-  ow.write(0xCC);
-  for (uint8_t i = 0; i < len; i++) { delayMicroseconds(90); ow.write(cmd[i]); }
-  for (uint8_t i = 0; i < rspLen; i++) { delayMicroseconds(90); rsp[i] = ow.read(); }
-  return true;
-}
-
-// Starszy BMS F0513: reset, CC 99, 400 ms, reset, komenda (0x31 model / 0x32 wersja), 2 bajty
-bool f0513Read(uint8_t cmd, uint16_t *out) {
-  if (!ow.reset()) return false;
-  delayMicroseconds(400);
-  ow.write(0xCC);
-  delayMicroseconds(90);
-  ow.write(0x99);
+// ---------- KOMENDY ----------
+// Kazda komenda: ENABLE w gore, 400 ms, reset, prefiks (0x33 z ROM lub 0xCC), dane, odpowiedz, ENABLE w dol.
+// Sukces = odpowiedz nie jest samymi 0xFF.
+static bool sendCmd(uint8_t prefix, const uint8_t *data, uint8_t len,
+                    uint8_t *out, uint8_t outLen, uint8_t *rom = nullptr) {
+  digitalWrite(PIN_EN, HIGH);
   delay(400);
-  if (!ow.reset()) return false;
+  mw.reset();
   delayMicroseconds(400);
-  ow.write(cmd);
-  uint8_t lo, hi;
-  delayMicroseconds(90); hi = ow.read();
-  delayMicroseconds(90); lo = ow.read();
-  *out = ((uint16_t)hi << 8) | lo;
+  mw.write(prefix);
+  if (prefix == 0x33) {
+    uint8_t r[8];
+    for (uint8_t i = 0; i < 8; i++) r[i] = mw.read();
+    if (rom) memcpy(rom, r, 8);
+  }
+  for (uint8_t i = 0; i < len; i++) mw.write(data[i]);
+  for (uint8_t i = 0; i < outLen; i++) out[i] = mw.read();
+  digitalWrite(PIN_EN, LOW);
+  delay(30);
+  for (uint8_t i = 0; i < outLen; i++) if (out[i] != 0xFF) return true;
+  return outLen == 0;
+}
+
+static bool sendCmdRetry(uint8_t prefix, const uint8_t *d, uint8_t len,
+                         uint8_t *out, uint8_t outLen, uint8_t *rom = nullptr) {
+  for (uint8_t i = 0; i < 3; i++) if (sendCmd(prefix, d, len, out, outLen, rom)) return true;
+  return false;
+}
+
+// Starszy BMS F0513: reset, CC 99, 400 ms, reset, 0x31 -> 2 bajty modelu
+static bool f0513Model(uint8_t *b1, uint8_t *b2) {
+  digitalWrite(PIN_EN, HIGH);
+  delay(400);
+  mw.reset(); delayMicroseconds(400);
+  mw.write(0xCC); mw.write(0x99);
+  delay(400);
+  mw.reset(); delayMicroseconds(400);
+  mw.write(0x31);
+  *b1 = mw.read(); *b2 = mw.read();
+  digitalWrite(PIN_EN, LOW);
+  return !(*b1 == 0xFF && *b2 == 0xFF) && !(*b1 == 0 && *b2 == 0);
+}
+
+// ---------- DANE BATERII ----------
+struct Battery {
+  uint8_t rom[8];
+  uint8_t msg[32];
+  bool    msgOk = false;
+  bool    liveOk = false;
+  bool    bmsError = false;     // msg[20] mlodszy nybble != 0 - kasowane komenda DA 04
+  uint8_t lockCauses = 0;       // blokada ladowarki: bit0 CS0, bit1 CS1, bit2 CS2, bit3 nybble 34
+  uint16_t cycles = 0;
+  uint8_t errorCode = 0;
+  uint16_t packMv = 0, cellMv[5] = {0};
+  float   t1 = NAN, t2 = NAN;
+};
+
+static uint8_t nswap(uint8_t b) { return (b >> 4) | (b << 4); }
+static uint8_t nyb(const uint8_t *d, uint8_t n) { return (n & 1) ? (d[n >> 1] >> 4) : (d[n >> 1] & 0x0F); }
+static uint8_t csum(const uint8_t *d, uint8_t s, uint8_t e) {
+  uint8_t x = 0; for (uint8_t i = s; i <= e; i++) x += nyb(d, i); return x & 0x0F;
+}
+static uint16_t le16(const uint8_t *b, int i) { return b[i] | (b[i + 1] << 8); }
+
+static bool readMsg(Battery &b) {
+  const uint8_t c[] = { 0xAA, 0x00 };
+  b.msgOk = sendCmdRetry(0x33, c, 2, b.msg, 32, b.rom);
+  if (!b.msgOk) return false;
+  b.bmsError  = (b.msg[20] & 0x0F) != 0;
+  b.lockCauses = 0;
+  if (nyb(b.msg, 41) != csum(b.msg, 0, 15))  b.lockCauses |= 1;
+  if (nyb(b.msg, 42) != csum(b.msg, 16, 31)) b.lockCauses |= 2;
+  if (nyb(b.msg, 43) != csum(b.msg, 32, 40)) b.lockCauses |= 4;
+  if (nyb(b.msg, 34) != 0)                   b.lockCauses |= 8;
+  b.cycles    = ((nswap(b.msg[26]) << 8) | nswap(b.msg[27])) & 0x0FFF;
+  b.errorCode = b.msg[19];
   return true;
 }
 
-// ---------- WYSOKI POZIOM ----------
-
-BmsType detectBms() {
-  uint8_t rom[8], msg[32];
-  const uint8_t READ_MSG[] = { 0xAA, 0x00 };
-  if (cmd33(READ_MSG, 2, rom, msg, 32) &&
-      !allSame(rom, 8, 0xFF) && !allSame(msg, 32, 0xFF)) {
-    Serial.print("ROM: ");
-    for (uint8_t i = 0; i < 8; i++) Serial.printf("%02X ", rom[i]);
-    Serial.println();
-    return BMS_STD;
-  }
-  uint16_t model;
-  if (f0513Read(0x31, &model) && model != 0xFFFF && model != 0x0000) {
-    Serial.printf("F0513, model: 0x%04X\n", model);
-    return BMS_F0513;
-  }
-  return BMS_NONE;
-}
-
-bool enterTestMode() {
-  uint8_t rom[8], rsp[1];
-  const uint8_t c[] = { 0xD9, 0x96, 0xA5 };
-  return cmd33(c, 3, rom, rsp, 1);
-}
-
-bool exitTestMode() {
-  uint8_t rsp[1];
-  const uint8_t c[] = { 0xD9, 0xFF, 0xFF };
-  return cmdCC(c, 3, rsp, 1);
-}
-
-// v[0] = cala bateria, v[1..5] = ogniwa (mV)
-bool readCells(uint16_t v[6]) {
-  uint8_t rsp[13];
-  const uint8_t c[] = { 0xD7, 0x00, 0x00, 0x0C };
-  if (!cmdCC(c, 4, rsp, 13)) return false;
-  if (allSame(rsp, 12, 0xFF)) return false;
-  for (uint8_t i = 0; i < 6; i++) v[i] = rsp[2 * i] | (rsp[2 * i + 1] << 8);
+static bool readLive(Battery &b) {
+  const uint8_t c[] = { 0xD7, 0x00, 0x00, 0xFF };
+  uint8_t p[29];
+  b.liveOk = sendCmdRetry(0xCC, c, 4, p, 29);
+  if (!b.liveOk) return false;
+  b.packMv = le16(p, 0);
+  for (uint8_t i = 0; i < 5; i++) b.cellMv[i] = le16(p, 2 + 2 * i);
+  b.t1 = le16(p, 14) / 10.0f - 273.15f;   // 1/10 K
+  b.t2 = le16(p, 16) / 10.0f - 273.15f;
+  for (uint8_t i = 0; i < 5; i++) if (b.cellMv[i] > 5000) { b.liveOk = false; return false; }
   return true;
 }
 
-bool resetErrors() {
-  uint8_t rom[8], rsp[1];
-  const uint8_t c[] = { 0xDA, 0x04 };
-  return cmd33(c, 2, rom, rsp, 1);
+static void printBattery(const Battery &b) {
+  Serial.printf("ROM: %02X%02X%02X%02X%02X%02X%02X%02X  data prod.: 20%02u-%02u-%02u\n",
+                b.rom[0], b.rom[1], b.rom[2], b.rom[3], b.rom[4], b.rom[5], b.rom[6], b.rom[7],
+                b.rom[0], b.rom[1], b.rom[2]);
+  Serial.printf("Cykle ladowania: %u   kod statusu: 0x%02X\n", b.cycles, b.errorCode);
+  Serial.printf("Blad BMS: %s   blokada ladowarki: %s (0x%X)\n",
+                b.bmsError ? "TAK" : "nie", b.lockCauses ? "TAK" : "nie", b.lockCauses);
+  if (b.liveOk) {
+    Serial.printf("Bateria: %u mV\n", b.packMv);
+    for (uint8_t i = 0; i < 5; i++) Serial.printf("  Ogniwo %u: %u mV\n", i + 1, b.cellMv[i]);
+    Serial.printf("Temperatury: %.1f C / %.1f C\n", b.t1, b.t2);
+  }
 }
 
-bool cellsOk(const uint16_t v[6]) {
+static bool healthOk(const Battery &b) {
+  if (!b.liveOk) return false;
   uint16_t mn = 0xFFFF, mx = 0;
-  for (uint8_t i = 1; i <= 5; i++) {
-    Serial.printf("Ogniwo %d: %u mV\n", i, v[i]);
-    if (v[i] < mn) mn = v[i];
-    if (v[i] > mx) mx = v[i];
-  }
-  Serial.printf("Bateria: %u mV, min %u, max %u, roznica %u mV\n", v[0], mn, mx, mx - mn);
-  return mn >= MIN_CELL_MV && mx <= MAX_CELL_MV && (mx - mn) <= MAX_DIFF_MV;
+  for (uint8_t i = 0; i < 5; i++) { mn = min(mn, b.cellMv[i]); mx = max(mx, b.cellMv[i]); }
+  bool cells = mn >= MIN_CELL_MV && mx <= MAX_CELL_MV && (mx - mn) <= MAX_DIFF_MV;
+  bool temps = b.t1 > MIN_TEMP_C && b.t1 < MAX_TEMP_C && b.t2 > MIN_TEMP_C && b.t2 < MAX_TEMP_C;
+  Serial.printf("Roznica ogniw: %u mV  -> ogniwa %s, temperatura %s\n",
+                mx - mn, cells ? "OK" : "ZLE", temps ? "OK" : "ZLA");
+  return cells && temps;
+}
+
+static bool resetBmsError() {
+  uint8_t r[1], rom[8];
+  const uint8_t tm[]  = { 0xD9, 0x96, 0xA5 };   // test mode
+  const uint8_t rst[] = { 0xDA, 0x04 };         // kasowanie rejestru bledow
+  const uint8_t ex[]  = { 0xD9, 0xFF, 0xFF };   // wyjscie z test mode
+  sendCmd(0x33, tm, 3, r, 1, rom);
+  bool ok = sendCmd(0x33, rst, 2, r, 1, rom);
+  sendCmd(0xCC, ex, 3, r, 0);
+  return ok;
 }
 
 // ---------- SYGNALIZACJA ----------
+enum Result { R_RESET_OK, R_BAD_HEALTH, R_NO_COMM, R_F0513, R_OK, R_CHARGER_LOCK, R_BMS_ERROR };
 
-void leds(bool g, bool r) { digitalWrite(PIN_LED_G, g); digitalWrite(PIN_LED_R, r); }
+static void leds(bool g, bool r) { digitalWrite(PIN_LED_G, g); digitalWrite(PIN_LED_R, r); }
 
-void showResult(int code) {
+static void showResult(Result code) {
   unsigned long t0 = millis();
   while (millis() - t0 < 5000) {
-    bool ph = ((millis() - t0) / 250) % 2;
+    unsigned long t = millis() - t0;
+    bool fast = (t / 125) % 2, slow = (t / 500) % 2, mid = (t / 250) % 2;
     switch (code) {
-      case 0: leds(1, 0); break;        // reset OK
-      case 1: leds(0, 1); break;        // ogniwa zle
-      case 2: leds(0, ph); break;       // brak komunikacji
-      case 3: leds(ph, !ph); break;     // F0513 - tylko odczyt
-      case 4: leds(ph, 0); break;       // diagnoza: ogniwa OK
+      case R_RESET_OK:     leds(1, 0);       break;
+      case R_OK:           leds(mid, 0);     break;
+      case R_BMS_ERROR:    leds(0, slow);    break;
+      case R_BAD_HEALTH:   leds(0, 1);       break;
+      case R_CHARGER_LOCK: leds(1, 1);       break;
+      case R_NO_COMM:      leds(0, fast);    break;
+      case R_F0513:        leds(mid, !mid);  break;
     }
     delay(10);
   }
@@ -225,53 +251,53 @@ void showResult(int code) {
 }
 
 // ---------- GLOWNA PROCEDURA ----------
-
-int runReset(bool doReset) {
-  Serial.println(doReset ? "\n=== RESET ===" : "\n=== DIAGNOZA ===");
-  digitalWrite(PIN_RELAY, RELAY_ON);   // przejmij linie od ladowarki
+static Result runProcedure(bool doReset) {
+  Serial.println(doReset ? "\n=== KASOWANIE BLEDU ===" : "\n=== DIAGNOZA ===");
+  digitalWrite(PIN_RELAY, RELAY_ON);   // przejmij DATA i ENABLE od ladowarki
   delay(300);
-  digitalWrite(PIN_EN, HIGH);          // wybudz interfejs BMS
-  delay(400);
 
-  int result = 2;
-  BmsType t = detectBms();
-
-  if (t == BMS_STD) {
-    uint16_t v[6];
-    enterTestMode();
-    delay(50);
-    if (!readCells(v)) {
-      Serial.println("Nie udalo sie odczytac ogniw");
-      result = 2;
-    } else if (!cellsOk(v)) {
-      Serial.println("Ogniwa poza zakresem - NIE kasuje bledow");
-      result = 1;
-    } else if (!doReset) {
-      Serial.println("Ogniwa OK (diagnoza - nic nie kasuje)");
-      result = 4;
+  Battery b;
+  Result res;
+  if (!readMsg(b)) {
+    uint8_t b1, b2;
+    if (f0513Model(&b1, &b2)) {
+      Serial.printf("Starszy BMS F0513, model BL%X%02X - tylko odczyt\n", b2, b1);
+      res = R_F0513;
     } else {
-      bool ok = resetErrors();
-      Serial.println(ok ? "Bledy skasowane" : "Reset nie powiodl sie");
-      result = ok ? 0 : 2;
+      Serial.println("Brak odpowiedzi z baterii");
+      res = R_NO_COMM;
     }
-    exitTestMode();
-  } else if (t == BMS_F0513) {
-    Serial.println("Starszy BMS F0513 - reset nieobslugiwany");
-    result = 3;
   } else {
-    Serial.println("Brak odpowiedzi z baterii");
+    readLive(b);
+    printBattery(b);
+    if (!healthOk(b)) {
+      Serial.println("Ogniwa/temperatura poza zakresem - nic nie kasuje");
+      res = R_BAD_HEALTH;
+    } else if (!doReset) {
+      res = b.bmsError ? R_BMS_ERROR : (b.lockCauses ? R_CHARGER_LOCK : R_OK);
+    } else if (b.bmsError) {
+      resetBmsError();
+      readMsg(b);
+      Serial.printf("Po kasowaniu: blad BMS %s\n", b.bmsError ? "NADAL JEST" : "skasowany");
+      if (b.bmsError) res = R_NO_COMM;
+      else res = b.lockCauses ? R_CHARGER_LOCK : R_RESET_OK;
+    } else {
+      Serial.println("Brak bledu BMS do skasowania");
+      res = b.lockCauses ? R_CHARGER_LOCK : R_OK;
+    }
+    if (res == R_CHARGER_LOCK)
+      Serial.println("Blokada ladowarki w ramce - ten reseter jej nie zdejmuje");
   }
 
   digitalWrite(PIN_EN, LOW);
   delay(100);
   digitalWrite(PIN_RELAY, RELAY_OFF);  // oddaj linie ladowarce
   Serial.println("=== KONIEC - jesli ladowarka nie ruszy, wyjmij i wloz baterie ===");
-  return result;
+  return res;
 }
 
-// Gleboki sen: ESP32 pobiera ulamek mA, wiec stabilizator 7805 sie nie grzeje.
-// Budzi go przycisk (IO27 do GND).
-void goSleep() {
+// Gleboki sen - budzi przycisk (IO27 do GND)
+static void goSleep() {
   Serial.println("Uspienie - czekam na przycisk");
   Serial.flush();
   rtc_gpio_pullup_en((gpio_num_t)PIN_BUTTON);
@@ -282,7 +308,6 @@ void goSleep() {
 
 void setup() {
   Serial.begin(115200);
-  ow.begin();
   pinMode(PIN_RELAY, OUTPUT);
   digitalWrite(PIN_RELAY, RELAY_OFF);
   pinMode(PIN_EN, OUTPUT);
@@ -290,18 +315,17 @@ void setup() {
   pinMode(PIN_BUTTON, INPUT_PULLUP);
   pinMode(PIN_LED_G, OUTPUT);
   pinMode(PIN_LED_R, OUTPUT);
+  mw.begin();
 
   if (esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_EXT0) {
     while (digitalRead(PIN_BUTTON) == LOW) delay(10);   // czekaj na puszczenie
-    showResult(runReset(true));
+    showResult(runProcedure(true));
   } else {
-    leds(1, 1); delay(300); leds(0, 0);  // test diod po wlozeniu baterii
+    leds(1, 1); delay(300); leds(0, 0);                 // test diod
     Serial.println("Reseter BMS Makita gotowy");
-    if (AUTO_DIAG) { delay(500); showResult(runReset(false)); }
+    if (AUTO_DIAG) { delay(500); showResult(runProcedure(false)); }
   }
   goSleep();
 }
 
-void loop() {
-  // nieuzywane - wszystko dzieje sie w setup(), potem gleboki sen
-}
+void loop() {}
