@@ -227,7 +227,7 @@ static bool resetBmsError() {
 }
 
 // ---------- SYGNALIZACJA ----------
-enum Result { R_RESET_OK, R_BAD_HEALTH, R_NO_COMM, R_F0513, R_OK, R_CHARGER_LOCK, R_BMS_ERROR };
+enum Result { RES_RESET_OK, RES_BAD_HEALTH, RES_NO_COMM, RES_F0513, RES_OK, RES_CHARGER_LOCK, RES_BMS_ERROR };
 
 static void leds(bool g, bool r) { digitalWrite(PIN_LED_G, g); digitalWrite(PIN_LED_R, r); }
 
@@ -237,13 +237,13 @@ static void showResult(Result code) {
     unsigned long t = millis() - t0;
     bool fast = (t / 125) % 2, slow = (t / 500) % 2, mid = (t / 250) % 2;
     switch (code) {
-      case R_RESET_OK:     leds(1, 0);       break;
-      case R_OK:           leds(mid, 0);     break;
-      case R_BMS_ERROR:    leds(0, slow);    break;
-      case R_BAD_HEALTH:   leds(0, 1);       break;
-      case R_CHARGER_LOCK: leds(1, 1);       break;
-      case R_NO_COMM:      leds(0, fast);    break;
-      case R_F0513:        leds(mid, !mid);  break;
+      case RES_RESET_OK:     leds(1, 0);       break;
+      case RES_OK:           leds(mid, 0);     break;
+      case RES_BMS_ERROR:    leds(0, slow);    break;
+      case RES_BAD_HEALTH:   leds(0, 1);       break;
+      case RES_CHARGER_LOCK: leds(1, 1);       break;
+      case RES_NO_COMM:      leds(0, fast);    break;
+      case RES_F0513:        leds(mid, !mid);  break;
     }
     delay(10);
   }
@@ -262,30 +262,30 @@ static Result runProcedure(bool doReset) {
     uint8_t b1, b2;
     if (f0513Model(&b1, &b2)) {
       Serial.printf("Starszy BMS F0513, model BL%X%02X - tylko odczyt\n", b2, b1);
-      res = R_F0513;
+      res = RES_F0513;
     } else {
       Serial.println("Brak odpowiedzi z baterii");
-      res = R_NO_COMM;
+      res = RES_NO_COMM;
     }
   } else {
     readLive(b);
     printBattery(b);
     if (!healthOk(b)) {
       Serial.println("Ogniwa/temperatura poza zakresem - nic nie kasuje");
-      res = R_BAD_HEALTH;
+      res = RES_BAD_HEALTH;
     } else if (!doReset) {
-      res = b.bmsError ? R_BMS_ERROR : (b.lockCauses ? R_CHARGER_LOCK : R_OK);
+      res = b.bmsError ? RES_BMS_ERROR : (b.lockCauses ? RES_CHARGER_LOCK : RES_OK);
     } else if (b.bmsError) {
       resetBmsError();
       readMsg(b);
       Serial.printf("Po kasowaniu: blad BMS %s\n", b.bmsError ? "NADAL JEST" : "skasowany");
-      if (b.bmsError) res = R_NO_COMM;
-      else res = b.lockCauses ? R_CHARGER_LOCK : R_RESET_OK;
+      if (b.bmsError) res = RES_NO_COMM;
+      else res = b.lockCauses ? RES_CHARGER_LOCK : RES_RESET_OK;
     } else {
       Serial.println("Brak bledu BMS do skasowania");
-      res = b.lockCauses ? R_CHARGER_LOCK : R_OK;
+      res = b.lockCauses ? RES_CHARGER_LOCK : RES_OK;
     }
-    if (res == R_CHARGER_LOCK)
+    if (res == RES_CHARGER_LOCK)
       Serial.println("Blokada ladowarki w ramce - ten reseter jej nie zdejmuje");
   }
 
