@@ -11,7 +11,9 @@
   Dzialanie:
     - normalnie przekaznik w spoczynku -> ladowarka rozmawia z bateria jak fabrycznie
     - po wlozeniu baterii: DIAGNOZA (tylko odczyt)
-    - przycisk: KASOWANIE bledu BMS (tylko przy dobrych ogniwach i temperaturze)
+    - krotkie wcisniecie przycisku: KASOWANIE bledu BMS (tylko przy dobrych ogniwach i temperaturze)
+    - przytrzymanie przycisku 2 s (obie diody sie zapala): WiFi "Makita-Reset", strona 192.168.4.1
+      (odczyt i kasowanie z telefonu); WiFi gasnie po 5 min bez uzycia lub po wcisnieciu przycisku
     - potem przekaznik oddaje linie ladowarce, ESP32 zasypia
 
   Diody (5 s):
@@ -251,6 +253,10 @@ static void showResult(Result code) {
 }
 
 // ---------- GLOWNA PROCEDURA ----------
+static Battery lastBat;
+static Result  lastRes = RES_NO_COMM;
+static bool    lastValid = false;
+
 static Result runProcedure(bool doReset) {
   Serial.println(doReset ? "\n=== KASOWANIE BLEDU ===" : "\n=== DIAGNOZA ===");
   digitalWrite(PIN_RELAY, RELAY_ON);   // przejmij DATA i ENABLE od ladowarki
@@ -293,7 +299,126 @@ static Result runProcedure(bool doReset) {
   delay(100);
   digitalWrite(PIN_RELAY, RELAY_OFF);  // oddaj linie ladowarce
   Serial.println("=== KONIEC - jesli ladowarka nie ruszy, wyjmij i wloz baterie ===");
+  lastBat = b; lastRes = res; lastValid = true;
   return res;
+}
+
+// ---------- WIFI (dlugie przytrzymanie przycisku) ----------
+#include <WiFi.h>
+#include <WebServer.h>
+
+#define WIFI_SSID      "Makita-Reset"
+#define WIFI_PASS      "makita123"         // min. 8 znakow - zmien na swoje
+#define HOLD_FOR_WIFI  2000                // ms przytrzymania przycisku
+#define WIFI_IDLE_MS   (5UL * 60 * 1000)   // wylacz WiFi po 5 min bez uzycia
+
+static WebServer server(80);
+static unsigned long lastUse = 0;
+
+static const char *resultText(Result r) {
+  switch (r) {
+    case RES_RESET_OK:     return "Błąd BMS skasowany";
+    case RES_OK:           return "Bateria OK, nie zablokowana";
+    case RES_BMS_ERROR:    return "Błąd BMS (blokada) – można skasować";
+    case RES_BAD_HEALTH:   return "Ogniwa lub temperatura poza zakresem – nic nie kasuję";
+    case RES_CHARGER_LOCK: return "Blokada ładowarki w ramce – ten reseter jej nie zdejmuje";
+    case RES_F0513:        return "Starszy BMS F0513 – tylko odczyt";
+    default:               return "Brak komunikacji z baterią";
+  }
+}
+
+static String jsonBattery() {
+  const Battery &b = lastBat;
+  String s = "{\"valid\":" + String(lastValid ? "true" : "false");
+  s += ",\"result\":" + String((int)lastRes);
+  s += ",\"text\":\"" + String(resultText(lastRes)) + "\"";
+  if (lastValid && b.msgOk) {
+    char buf[200];
+    snprintf(buf, sizeof(buf),
+      ",\"rom\":\"%02X%02X%02X%02X%02X%02X%02X%02X\",\"date\":\"20%02u-%02u-%02u\",\"cycles\":%u,\"status\":\"0x%02X\",\"bmsError\":%s,\"chargerLock\":%s",
+      b.rom[0], b.rom[1], b.rom[2], b.rom[3], b.rom[4], b.rom[5], b.rom[6], b.rom[7],
+      b.rom[0], b.rom[1], b.rom[2], b.cycles, b.errorCode,
+      b.bmsError ? "true" : "false", b.lockCauses ? "true" : "false");
+    s += buf;
+  }
+  if (lastValid && b.liveOk) {
+    s += ",\"pack\":" + String(b.packMv) + ",\"cells\":[";
+    for (uint8_t i = 0; i < 5; i++) { if (i) s += ","; s += String(b.cellMv[i]); }
+    s += "],\"t1\":" + String(b.t1, 1) + ",\"t2\":" + String(b.t2, 1);
+  }
+  return s + "}";
+}
+
+static const char PAGE[] PROGMEM = R"HTML(<!DOCTYPE html><html lang="pl"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>Makita Reset</title>
+<style>body{font-family:sans-serif;margin:0;padding:16px;background:#111;color:#eee}
+h1{font-size:20px;margin:0 0 12px}.card{background:#1e1e1e;border-radius:12px;padding:14px;margin-bottom:12px}
+#st{font-size:17px;font-weight:600}.ok{color:#4caf50}.warn{color:#ffb300}.bad{color:#ef5350}
+table{width:100%;border-collapse:collapse}td{padding:4px 0}td:last-child{text-align:right}
+.cell{display:flex;align-items:center;gap:8px;margin:4px 0}.bar{flex:1;height:10px;background:#333;border-radius:5px}
+.bar i{display:block;height:100%;border-radius:5px;background:#4caf50}
+button{width:100%;padding:14px;font-size:16px;border:0;border-radius:10px;margin-top:8px;color:#fff;background:#00897b}
+button.red{background:#c62828}button:disabled{opacity:.5}small{color:#999}</style></head><body>
+<h1>Reseter BMS Makita</h1>
+<div class="card"><div id="st">Wciśnij „Odczytaj”</div></div>
+<div class="card" id="info" hidden><table>
+<tr><td>Data produkcji</td><td id="date"></td></tr><tr><td>Cykle ładowania</td><td id="cyc"></td></tr>
+<tr><td>Kod statusu</td><td id="code"></td></tr><tr><td>Błąd BMS</td><td id="err"></td></tr>
+<tr><td>Blokada ładowarki</td><td id="lock"></td></tr><tr><td>Napięcie</td><td id="pack"></td></tr>
+<tr><td>Temperatury</td><td id="temp"></td></tr></table><div id="cells"></div></div>
+<button id="rd" onclick="act('read')">Odczytaj</button>
+<button id="rs" class="red" onclick="if(confirm('Skasować błąd BMS? Tylko przy dobrych ogniwach.'))act('reset')">Kasuj błąd BMS</button>
+<p><small>Odczyt trwa kilka sekund. Po kasowaniu wyjmij i włóż baterię do ładowarki.</small></p>
+<script>
+const cls={0:'ok',4:'ok',6:'warn',5:'warn',3:'warn',1:'bad',2:'bad'};
+function $(i){return document.getElementById(i)}
+async function act(a){$('rd').disabled=$('rs').disabled=true;$('st').textContent='Czekaj…';$('st').className='';
+try{const r=await fetch('/api/'+a,{method:a=='reset'?'POST':'GET'});show(await r.json())}
+catch(e){$('st').textContent='Brak połączenia z reseterem';$('st').className='bad'}
+$('rd').disabled=$('rs').disabled=false}
+function show(d){$('st').textContent=d.text;$('st').className=cls[d.result]||'';
+if(!d.rom){$('info').hidden=true;return}$('info').hidden=false;
+$('date').textContent=d.date;$('cyc').textContent=d.cycles;$('code').textContent=d.status;
+$('err').textContent=d.bmsError?'TAK':'nie';$('lock').textContent=d.chargerLock?'TAK':'nie';
+$('pack').textContent=d.pack?(d.pack/1000).toFixed(2)+' V':'–';
+$('temp').textContent=d.t1!==undefined?d.t1+' / '+d.t2+' °C':'–';
+let h='';if(d.cells){const mn=Math.min(...d.cells),mx=Math.max(...d.cells);
+d.cells.forEach((v,i)=>{const p=Math.max(0,Math.min(100,(v-3000)/12));
+h+=`<div class="cell"><span>${i+1}</span><div class="bar"><i style="width:${p}%;background:${v<3000?'#ef5350':'#4caf50'}"></i></div><span>${(v/1000).toFixed(3)} V</span></div>`});
+h+=`<small>Różnica ogniw: ${mx-mn} mV</small>`}$('cells').innerHTML=h}
+fetch('/api/last').then(r=>r.json()).then(d=>{if(d.valid)show(d)});
+</script></body></html>)HTML";
+
+static void wifiMode() {
+  Serial.println("Tryb WiFi: " WIFI_SSID " / " WIFI_PASS " -> http://192.168.4.1");
+  WiFi.mode(WIFI_AP);
+  WiFi.softAP(WIFI_SSID, WIFI_PASS);
+  server.on("/", []() { lastUse = millis(); server.send_P(200, "text/html; charset=utf-8", PAGE); });
+  server.on("/api/last", []() { lastUse = millis(); server.send(200, "application/json", jsonBattery()); });
+  server.on("/api/read", []() {
+    runProcedure(false); lastUse = millis();
+    server.send(200, "application/json", jsonBattery());
+  });
+  server.on("/api/reset", HTTP_POST, []() {
+    runProcedure(true); lastUse = millis();
+    server.send(200, "application/json", jsonBattery());
+  });
+  server.begin();
+  lastUse = millis();
+  while (millis() - lastUse < WIFI_IDLE_MS) {
+    server.handleClient();
+    leds(((millis() / 100) % 20) == 0, 0);            // zielone mrugniecie co 2 s = WiFi wlaczone
+    if (digitalRead(PIN_BUTTON) == LOW) {               // przycisk = wylacz WiFi
+      while (digitalRead(PIN_BUTTON) == LOW) delay(10);
+      break;
+    }
+    delay(2);
+  }
+  leds(0, 0);
+  server.stop();
+  WiFi.softAPdisconnect(true);
+  WiFi.mode(WIFI_OFF);
+  Serial.println("WiFi wylaczone");
 }
 
 // Gleboki sen - budzi przycisk (IO27 do GND)
@@ -318,8 +443,15 @@ void setup() {
   mw.begin();
 
   if (esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_EXT0) {
-    while (digitalRead(PIN_BUTTON) == LOW) delay(10);   // czekaj na puszczenie
-    showResult(runProcedure(true));
+    unsigned long t0 = millis();
+    bool wifi = false;
+    while (digitalRead(PIN_BUTTON) == LOW) {             // jak dlugo trzymany?
+      if (!wifi && millis() - t0 >= HOLD_FOR_WIFI) { wifi = true; leds(1, 1); }
+      delay(10);
+    }
+    leds(0, 0);
+    if (wifi) wifiMode();
+    else showResult(runProcedure(true));
   } else {
     leds(1, 1); delay(300); leds(0, 0);                 // test diod
     Serial.println("Reseter BMS Makita gotowy");
