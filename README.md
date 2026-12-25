@@ -15,6 +15,17 @@ Pełny schemat w A3: [docs/schemat_reseter_makita.pdf](docs/schemat_reseter_maki
   (każde 3,0–4,25 V, różnica ≤ 0,1 V, temperatura −10…60 °C).
 - Potem przekaźnik oddaje linie ładowarce, a ESP32 przechodzi w głęboki sen.
 
+## Obsługa z telefonu (WiFi)
+
+1. Przytrzymaj przycisk **2 s**, aż zapalą się obie diody, i puść.
+2. Połącz telefon z siecią **Makita-Reset** (hasło `makita123` – zmień w kodzie).
+3. Otwórz **http://192.168.4.1** – przyciski „Odczytaj” i „Kasuj błąd BMS”, napięcia ogniw,
+   temperatury, cykle, stan blokady.
+4. WiFi gaśnie po 5 min bez użycia albo po krótkim wciśnięciu przycisku.
+
+Przy włączonym WiFi ESP32 pobiera ok. 100–150 mA, więc stabilizator 7805 grzeje się
+(ok. 2 W przy 20 V z baterii) – daj mu mały radiator albo użyj przetwornicy MP1584.
+
 ## Diody (5 s)
 
 | Sygnał | Znaczenie |
