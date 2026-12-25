@@ -165,6 +165,8 @@ struct Battery {
   uint8_t lockCauses = 0;       // blokada ladowarki: bit0 CS0, bit1 CS1, bit2 CS2, bit3 nybble 34
   uint16_t cycles = 0;
   uint8_t errorCode = 0;
+  uint8_t errNib = 0;           // kod bledu BMS (nybble 40); 0xF = BMS uznal baterie za uszkodzona
+  uint8_t odPct = 0, olPct = 0; // liczniki zuzycia: nadmierne rozladowania / przeciazenia
   uint16_t packMv = 0, cellMv[5] = {0};
   float   t1 = NAN, t2 = NAN;
 };
@@ -188,6 +190,10 @@ static bool readMsg(Battery &b) {
   if (nyb(b.msg, 34) != 0)                   b.lockCauses |= 8;
   b.cycles    = ((nswap(b.msg[26]) << 8) | nswap(b.msg[27])) & 0x0FFF;
   b.errorCode = b.msg[19];
+  b.errNib    = b.msg[20] & 0x0F;
+  uint8_t ol  = nswap(b.msg[25]);
+  b.olPct     = (ol & 0xE0) ? (uint8_t)((ol & 0x1F) * 5) : 0;
+  b.odPct     = (uint8_t)((((uint8_t)~b.msg[24]) >> 4) * 5.33f + 0.5f);
   return true;
 }
 
@@ -208,7 +214,7 @@ static void printBattery(const Battery &b) {
   Serial.printf("ROM: %02X%02X%02X%02X%02X%02X%02X%02X  data prod.: 20%02u-%02u-%02u\n",
                 b.rom[0], b.rom[1], b.rom[2], b.rom[3], b.rom[4], b.rom[5], b.rom[6], b.rom[7],
                 b.rom[0], b.rom[1], b.rom[2]);
-  Serial.printf("Cykle ladowania: %u   kod statusu: 0x%02X\n", b.cycles, b.errorCode);
+  Serial.printf("Liczba ladowan: %u   kod statusu: 0x%02X\n", b.cycles, b.errorCode);
   Serial.printf("Blad BMS: %s   blokada ladowarki: %s (0x%X)\n",
                 b.bmsError ? "TAK" : "nie", b.lockCauses ? "TAK" : "nie", b.lockCauses);
   if (b.liveOk) {
@@ -430,12 +436,13 @@ static String jsonBattery() {
   s += ",\"result\":" + String((int)lastRes);
   s += ",\"text\":\"" + String(resultText(lastRes)) + "\"";
   if (lastValid && b.msgOk) {
-    char buf[200];
+    char buf[320];
     snprintf(buf, sizeof(buf),
-      ",\"rom\":\"%02X%02X%02X%02X%02X%02X%02X%02X\",\"date\":\"20%02u-%02u-%02u\",\"cycles\":%u,\"status\":\"0x%02X\",\"bmsError\":%s,\"chargerLock\":%s",
+      ",\"rom\":\"%02X%02X%02X%02X%02X%02X%02X%02X\",\"date\":\"20%02u-%02u-%02u\",\"cycles\":%u,\"status\":\"0x%02X\",\"bmsError\":%s,\"chargerLock\":%s,\"errNib\":%u,\"causes\":%u,\"od\":%u,\"ol\":%u",
       b.rom[0], b.rom[1], b.rom[2], b.rom[3], b.rom[4], b.rom[5], b.rom[6], b.rom[7],
       b.rom[0], b.rom[1], b.rom[2], b.cycles, b.errorCode,
-      b.bmsError ? "true" : "false", b.lockCauses ? "true" : "false");
+      b.bmsError ? "true" : "false", b.lockCauses ? "true" : "false",
+      b.errNib, b.lockCauses, b.odPct, b.olPct);
     s += buf;
   }
   if (lastValid && b.liveOk) {
@@ -459,10 +466,13 @@ button.red{background:#c62828}button:disabled{opacity:.5}small{color:#999}</styl
 <h1>Reseter BMS Makita</h1>
 <div class="card"><div id="st">Wciśnij „Odczytaj”</div></div>
 <div class="card" id="info" hidden><table>
-<tr><td>Data produkcji</td><td id="date"></td></tr><tr><td>Cykle ładowania</td><td id="cyc"></td></tr>
+<tr><td>Data produkcji</td><td id="date"></td></tr><tr><td>Liczba ładowań</td><td id="cyc"></td></tr>
 <tr><td>Kod statusu</td><td id="code"></td></tr><tr><td>Błąd BMS</td><td id="err"></td></tr>
 <tr><td>Blokada ładowarki</td><td id="lock"></td></tr><tr><td>Napięcie</td><td id="pack"></td></tr>
-<tr><td>Temperatury</td><td id="temp"></td></tr></table><div id="cells"></div></div>
+<tr><td>Temperatury</td><td id="temp"></td></tr>
+<tr><td>Nadmierne rozładowania</td><td id="od"></td></tr><tr><td>Przeciążenia</td><td id="ol"></td></tr>
+</table><div id="cells"></div></div>
+<div class="card" id="why" hidden><b>Dlaczego i co zrobić</b><ul id="whyl" style="padding-left:18px;margin:8px 0 0"></ul></div>
 <button id="rd" onclick="act('read')">Odczytaj</button>
 <button id="rs" class="red" onclick="if(confirm('Skasować błąd BMS? Tylko przy dobrych ogniwach.'))act('reset')">Kasuj błąd BMS</button>
 <p><small>Odczyt trwa kilka sekund. Po kasowaniu wyjmij i włóż baterię do ładowarki.</small></p>
@@ -476,15 +486,37 @@ try{const r=await fetch('/api/'+a,{method:a=='reset'?'POST':'GET'});show(await r
 catch(e){$('st').textContent='Brak połączenia z reseterem';$('st').className='bad'}
 $('rd').disabled=$('rs').disabled=false}
 function show(d){$('st').textContent=d.text;$('st').className=cls[d.result]||'';
-if(!d.rom){$('info').hidden=true;return}$('info').hidden=false;
+if(!d.rom){$('info').hidden=true;why(d);return}$('info').hidden=false;
 $('date').textContent=d.date;$('cyc').textContent=d.cycles;$('code').textContent=d.status;
-$('err').textContent=d.bmsError?'TAK':'nie';$('lock').textContent=d.chargerLock?'TAK':'nie';
+$('err').textContent=d.bmsError?'TAK (kod '+d.errNib+')':'nie';$('lock').textContent=d.chargerLock?'TAK':'nie';
+$('od').textContent=d.od+' %';$('ol').textContent=d.ol+' %';
 $('pack').textContent=d.pack?(d.pack/1000).toFixed(2)+' V':'–';
 $('temp').textContent=d.t1!==undefined?d.t1+' / '+d.t2+' °C':'–';
 let h='';if(d.cells){const mn=Math.min(...d.cells),mx=Math.max(...d.cells);
 d.cells.forEach((v,i)=>{const p=Math.max(0,Math.min(100,(v-3000)/12));
 h+=`<div class="cell"><span>${i+1}</span><div class="bar"><i style="width:${p}%;background:${v<3000?'#ef5350':'#4caf50'}"></i></div><span>${(v/1000).toFixed(3)} V</span></div>`});
-h+=`<small>Różnica ogniw: ${mx-mn} mV</small>`}$('cells').innerHTML=h}
+h+=`<small>Różnica ogniw: ${mx-mn} mV</small>`}$('cells').innerHTML=h;why(d)}
+function why(d){const L=[];const add=(t,a)=>L.push(`<li style="margin-bottom:8px">${t}<br><small>➜ ${a}</small></li>`);
+if(d.result==2){add('Reseter nie dostaje odpowiedzi z baterii.','Sprawdź, czy bateria jest dobrze wsunięta, styki są czyste, a przewody DATA i ENABLE podłączone. Spróbuj ponownie.')}
+if(d.result==3){add('To starszy typ BMS (F0513) – reseter potrafi go tylko odczytać.','Kasowanie błędów dla tego typu nie jest obsługiwane.')}
+if(d.cells){const mn=Math.min(...d.cells),mx=Math.max(...d.cells),lo=d.cells.indexOf(mn)+1,hi=d.cells.indexOf(mx)+1;
+if(mn<2500)add(`Ogniwo ${lo} ma tylko ${(mn/1000).toFixed(2)} V – jest głęboko rozładowane i może być trwale uszkodzone.`,'Nie kasuj błędu i nie ładuj tej baterii normalnie. Taka bateria nadaje się do wymiany ogniw w serwisie albo do utylizacji.');
+else if(mn<3000)add(`Ogniwo ${lo} ma ${(mn/1000).toFixed(2)} V – poniżej bezpiecznego minimum 3,0 V.`,'Bateria była za mocno rozładowana. Nie kasuj błędu, dopóki ogniwa nie wrócą powyżej 3,0 V – to zadanie dla serwisu lub ładowarki z funkcją powolnego ładowania ogniw.');
+if(mx>4250)add(`Ogniwo ${hi} pokazuje ${(mx/1000).toFixed(2)} V – za dużo jak na ogniwo Li-ion.`,'Odczyt jest podejrzany albo ogniwo przeładowane. Nie ładuj tej baterii.');
+if(mn>=2500&&mx-mn>100)add(`Ogniwa są niezrównoważone: różnica ${mx-mn} mV (ogniwo ${lo} najniższe, ${hi} najwyższe).`,`Najczęściej to zerwany przewód balansujący albo słabe ogniwo ${lo}. Sprawdź zgrzewy i przewody przy tym ogniwie. Nie kasuj błędu przed naprawą.`)}
+if(d.t1!==undefined){const t=[d.t1,d.t2];
+if(t.some(v=>v<-25||v>90))add('Jeden z czujników temperatury pokazuje nierealną wartość.','Prawdopodobnie uszkodzony termistor w baterii – ładowarka może odmawiać ładowania. Wymaga naprawy.');
+else if(t.some(v=>v>60))add(`Bateria jest za gorąca (${Math.max(...t)} °C).`,'Odczekaj, aż ostygnie do temperatury pokojowej, i odczytaj ponownie.');
+else if(t.some(v=>v<-10))add(`Bateria jest za zimna (${Math.min(...t)} °C).`,'Ogrzej ją w temperaturze pokojowej i odczytaj ponownie.')}
+if(d.bmsError){if(d.errNib==15)add('BMS oznaczył baterię jako uszkodzoną (kod 15).','To poważny błąd – nie kasuj go „na ślepo”. Sprawdź ogniwa i przewody; jeśli wszystko jest w normie, możesz spróbować skasować, ale obserwuj baterię przy pierwszym ładowaniu.');
+else if(d.result==6)add(`BMS zapisał błąd (kod ${d.errNib}) – np. po przegrzaniu, przeciążeniu albo chwilowym spadku napięcia. Ogniwa i temperatura są teraz w normie.`,'Możesz skasować błąd przyciskiem „Kasuj błąd BMS”, potem wyjmij i włóż baterię do ładowarki.');
+else add(`BMS zapisał błąd (kod ${d.errNib}).`,'Najpierw usuń problemy opisane wyżej – dopiero potem kasowanie ma sens.')}
+if(d.chargerLock)add('W danych baterii jest ustawiona blokada ładowarki (zapisywana przez BMS po poważniejszym zdarzeniu).','Ten reseter jej nie zdejmuje, bo wymaga to zapisu danych w pamięci BMS. Jeśli ogniwa są w porządku, użyj narzędzia z pełnym odblokowaniem (np. PocketOBI).');
+if(d.od>=50)add(`Licznik nadmiernych rozładowań jest wysoki (${d.od} %).`,'Bateria często pracowała do całkowitego rozładowania – to częsta przyczyna blokad. Ładuj ją wcześniej.');
+if(d.ol>=50)add(`Licznik przeciążeń jest wysoki (${d.ol} %).`,'Bateria była często mocno obciążana (np. ciężka praca narzędzia). Ogniwa mogą być zużyte.');
+if(d.result==0)add('Błąd BMS został skasowany.','Wyjmij baterię i włóż ją ponownie do ładowarki. Obserwuj pierwsze ładowanie.');
+if(!L.length&&d.result==4)add('Bateria jest sprawna i nie jest zablokowana.','Nic nie trzeba robić.');
+$('why').hidden=!L.length;$('whyl').innerHTML=L.join('')}
 fetch('/api/last').then(r=>r.json()).then(d=>{if(d.valid)show(d)});
 async function sniff(){try{const d=await(await fetch('/api/sniff')).json();
 if(d.cells){$('snl').innerHTML=`<small>${d.liveAge} s temu</small><br>${(d.pack/1000).toFixed(2)} V · `+d.cells.map(v=>(v/1000).toFixed(3)).join(' / ')+` V<br>${d.t1} / ${d.t2} °C`}
