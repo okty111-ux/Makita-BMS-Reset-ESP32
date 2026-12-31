@@ -101,7 +101,7 @@ public:
   void begin() {
     gpio_reset_pin(pin);
     gpio_set_direction(pin, GPIO_MODE_INPUT_OUTPUT_OD);
-    gpio_set_pull_mode(pin, GPIO_FLOATING);         // podciaganie zewnetrzne
+    gpio_set_pull_mode(pin, GPIO_PULLUP_ONLY);      // slabe podciaganie wewn.; wlasciwe = zewnetrzne
     rel();
   }
   // BMS Makity NIE daje standardowego impulsu obecnosci - wynik tylko informacyjny
@@ -153,8 +153,10 @@ static bool sendCmd(uint8_t prefix, const uint8_t *data, uint8_t len,
   for (uint8_t i = 0; i < outLen; i++) out[i] = mw.read();
   digitalWrite(PIN_EN, LOW);
   delay(30);
-  for (uint8_t i = 0; i < outLen; i++) if (out[i] != 0xFF) return true;
-  return outLen == 0;
+  if (outLen == 0) return true;
+  bool allFF = true, all00 = true;                 // same 0xFF lub same 0x00 = brak baterii
+  for (uint8_t i = 0; i < outLen; i++) { if (out[i] != 0xFF) allFF = false; if (out[i] != 0x00) all00 = false; }
+  return !allFF && !all00;
 }
 
 static bool sendCmdRetry(uint8_t prefix, const uint8_t *d, uint8_t len,
@@ -231,7 +233,7 @@ static bool readLive(Battery &b) {
   b.cellCount = (b.cellMv[4] < 1000 && b.cellMv[3] >= 1000) ? 4 : 5;
   b.t1 = le16(p, 14) / 10.0f - 273.15f;   // 1/10 K
   b.t2 = le16(p, 16) / 10.0f - 273.15f;
-  for (uint8_t i = 0; i < b.cellCount; i++) if (b.cellMv[i] > 5000) { b.liveOk = false; return false; }
+  for (uint8_t i = 0; i < b.cellCount; i++) if (b.cellMv[i] > 5000 || b.cellMv[i] == 0) { b.liveOk = false; return false; }
   return true;
 }
 
