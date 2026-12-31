@@ -443,6 +443,49 @@ static Result runProcedure(bool doReset) {
 
 #define MDNS_NAME      "makita"            // strona: http://makita.local
 
+// ---------- AKTUALIZACJA Z GITHUBA (wymaga polaczenia z siecia domowa z internetem) ----------
+#include <HTTPClient.h>
+#include <HTTPUpdate.h>
+#include <WiFiClientSecure.h>
+#ifndef FW_VERSION
+#define FW_VERSION "dev"                   // wersje wydan wstawia GitHub Actions (np. v1.0.0)
+#endif
+#define GH_REPO "okty111-ux/Makita-BMS-Reset-ESP32"
+#if CONFIG_IDF_TARGET_ESP32C3
+#define GH_ASSET "makita-bms-reset-c3-app.bin"
+#else
+#define GH_ASSET "makita-bms-reset-d1mini-app.bin"
+#endif
+
+static String ghLatestTag() {
+  WiFiClientSecure c; c.setInsecure();
+  HTTPClient h;
+  if (!h.begin(c, "https://api.github.com/repos/" GH_REPO "/releases/latest")) return "";
+  h.addHeader("User-Agent", "makita-bms-reset");
+  h.addHeader("Accept", "application/vnd.github+json");
+  int code = h.GET();
+  String tag;
+  if (code == 200) {
+    String body = h.getString();
+    int i = body.indexOf("\"tag_name\"");
+    if (i >= 0) { int a = body.indexOf('"', body.indexOf(':', i) + 1); int b = body.indexOf('"', a + 1);
+                  if (a > 0 && b > a) tag = body.substring(a + 1, b); }
+  }
+  h.end();
+  return tag;
+}
+
+static String ghUpdate() {
+  WiFiClientSecure c; c.setInsecure();
+  httpUpdate.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
+  httpUpdate.rebootOnUpdate(false);
+  t_httpUpdate_return r = httpUpdate.update(c,
+      "https://github.com/" GH_REPO "/releases/latest/download/" GH_ASSET);
+  if (r == HTTP_UPDATE_OK) return "OK";
+  if (r == HTTP_UPDATE_NO_UPDATES) return "Brak aktualizacji";
+  return "Błąd: " + httpUpdate.getLastErrorString();
+}
+
 #define WIFI_SSID      "Makita-Reset"
 #define WIFI_PASS      "makita123"         // min. 8 znakow - zmien na swoje
 #define HOLD_FOR_WIFI  2000                // ms przytrzymania przycisku
@@ -587,11 +630,25 @@ button.gray{background:#555}a{color:#4db6ac}small{color:#999}</style></head><bod
 <small>Po połączeniu strona będzie dostępna w sieci domowej pod adresem <b>http://makita.local</b>
 albo pod adresem IP pokazanym wyżej. Sieć „Makita-Reset” działa dalej jako zapasowa.</small></div>
 <form method="POST" action="/api/wifi/clear"><button class="gray">Zapomnij sieć domową</button></form>
+<div class="card" style="margin-top:12px"><b>Aktualizacja z GitHuba</b><div id="up" style="margin-top:6px">Wersja: …</div>
+<button id="chk" onclick="chk()">Sprawdź aktualizację</button><button id="go" onclick="go()" hidden>Aktualizuj</button>
+<small>Wymaga połączenia z siecią domową z internetem. Nie wyłączaj zasilania w trakcie (ok. 1 min).</small></div>
 <p><a href="/">← Wróć</a></p><p style="text-align:center"><small>przygotował Okty</small></p>
 <script>fetch('/api/net').then(r=>r.json()).then(n=>{document.getElementById('st').innerHTML=
 n.ssid?(n.connected?`Połączono z <b>${n.ssid}</b><br>IP: <b>${n.ip}</b><br>Adres: <b>http://makita.local</b>`
 :`Zapisana sieć <b>${n.ssid}</b> – brak połączenia (złe hasło albo za daleko)`)
-:'Brak zapisanej sieci domowej – działa tylko sieć „Makita-Reset” (192.168.4.1).'})</script>
+:'Brak zapisanej sieci domowej – działa tylko sieć „Makita-Reset” (192.168.4.1).';
+document.getElementById('up').innerHTML='Zainstalowana wersja: <b>'+n.version+'</b>'});
+async function chk(){const u=document.getElementById('up');u.textContent='Sprawdzam…';
+try{const d=await(await fetch('/api/update/check')).json();
+if(!d.latest){u.innerHTML='Nie udało się sprawdzić (brak internetu albo brak wydań na GitHubie). Wersja: <b>'+d.current+'</b>';return}
+u.innerHTML=`Zainstalowana: <b>${d.current}</b><br>Na GitHubie: <b>${d.latest}</b>`+(d.available?'':'<br>Masz najnowszą wersję.');
+document.getElementById('go').hidden=!d.available}catch(e){u.textContent='Błąd połączenia'}}
+async function go(){if(!confirm('Pobrać i zainstalować nową wersję?'))return;const u=document.getElementById('up');
+u.textContent='Pobieram i instaluję… nie wyłączaj zasilania';document.getElementById('go').disabled=true;
+try{const t=await(await fetch('/api/update',{method:'POST'})).text();
+u.textContent=t=='OK'?'Zaktualizowano. Reseter uruchamia się ponownie – odśwież stronę za ok. 15 s.':t}catch(e){u.textContent='Reseter uruchamia się ponownie – odśwież stronę za chwilę.'}}
+</script>
 </body></html>)HTML";
 
 static String homeSsid, homePass;
@@ -625,7 +682,7 @@ static void wifiMode() {
     lastUse = millis();
     bool c = WiFi.status() == WL_CONNECTED;
     String j = "{\"ssid\":\"" + homeSsid + "\",\"connected\":" + (c ? "true" : "false") +
-               ",\"ip\":\"" + (c ? WiFi.localIP().toString() : String("")) + "\"}";
+               ",\"ip\":\"" + (c ? WiFi.localIP().toString() : String("")) + "\",\"version\":\"" FW_VERSION "\"}";
     server.send(200, "application/json", j);
   });
   server.on("/api/wifi", HTTP_POST, []() {
@@ -637,6 +694,22 @@ static void wifiMode() {
       "Zapisano. Reseter uruchamia się ponownie – za chwilę otwórz <b>http://makita.local</b> w sieci domowej "
       "albo połącz się ponownie z „Makita-Reset”.</body>");
     delay(1500); ESP.restart();
+  });
+  server.on("/api/update/check", []() {
+    lastUse = millis();
+    String latest = (WiFi.status() == WL_CONNECTED) ? ghLatestTag() : "";
+    bool avail = latest.length() && latest != FW_VERSION;
+    server.send(200, "application/json", "{\"current\":\"" FW_VERSION "\",\"latest\":\"" + latest +
+                "\",\"available\":" + (avail ? "true" : "false") + "}");
+  });
+  server.on("/api/update", HTTP_POST, []() {
+    lastUse = millis();
+    if (WiFi.status() != WL_CONNECTED) { server.send(200, "text/plain; charset=utf-8", "Brak połączenia z siecią domową"); return; }
+    Serial.println("Aktualizacja z GitHuba...");
+    String r = ghUpdate();
+    Serial.println(r);
+    server.send(200, "text/plain; charset=utf-8", r);
+    if (r == "OK") { delay(1500); ESP.restart(); }
   });
   server.on("/api/wifi/clear", HTTP_POST, []() {
     Preferences pr; pr.begin("wifi", false); pr.clear(); pr.end();
@@ -704,7 +777,7 @@ void setup() {
 
   if (ALWAYS_ON) {                                      // bez usypiania
     leds(1, 1); delay(300); leds(0, 0);
-    Serial.println("Reseter BMS Makita - tryb staly (WiFi + podsluch)");
+    Serial.println("Reseter BMS Makita " FW_VERSION " - tryb staly (WiFi + podsluch)");
     if (AUTO_DIAG) { delay(500); showResult(runProcedure(false)); }
     wifiMode();                                         // nie wraca; przycisk = kasowanie
   }

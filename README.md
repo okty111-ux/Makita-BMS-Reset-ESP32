@@ -36,6 +36,15 @@ zostawiona w odłączonej ładowarce będzie się powoli rozładowywać.
 Przy włączonym WiFi ESP32 pobiera ok. 100–150 mA, więc stabilizator 7805 grzeje się
 (ok. 2 W przy 20 V z baterii) – daj mu mały radiator albo użyj przetwornicy MP1584.
 
+## Sieć domowa i aktualizacje
+
+- Na stronie **Ustawienia Wi-Fi** wpisz swoją sieć domową – hasło zapisuje się tylko w pamięci
+  reseteru (nie w kodzie). Strona będzie wtedy pod **http://makita.local** (albo IP z routera),
+  a sieć „Makita-Reset” zostaje jako zapasowa.
+- **Aktualizacja z GitHuba**: na tej samej stronie „Sprawdź aktualizację” → „Aktualizuj”.
+  Reseter pobiera plik `*-app.bin` z najnowszego wydania (Releases).
+  Nowe wydanie: Actions → „Kompilacja i wydanie” → Run workflow → numer wersji (np. 1.0.1).
+
 ## Podgląd transmisji ładowarka ↔ bateria
 
 Wejście IO34 (dzielnik R9 22 kΩ / R10 33 kΩ z linii DATA baterii) tylko słucha – przekaźnik

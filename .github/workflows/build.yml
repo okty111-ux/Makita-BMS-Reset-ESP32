@@ -37,6 +37,8 @@ jobs:
         run: cmp src/main.cpp arduino/makita_bms_reset/firmware.cpp
 
       - name: Kompilacja (ESP32 D1 mini i ESP32-C3 Super Mini)
+        env:
+          PLATFORMIO_BUILD_FLAGS: ${{ inputs.version != '' && format('-DFW_VERSION=\"v{0}\"', inputs.version) || '' }}
         run: pio run
 
       - name: Scalenie w jeden plik (flash od 0x0)
