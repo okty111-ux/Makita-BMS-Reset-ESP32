@@ -498,13 +498,15 @@ button.red{background:#c62828}button:disabled{opacity:.5}small{color:#999}</styl
 <tr><td>Data produkcji</td><td id="date"></td></tr><tr><td>Liczba ładowań</td><td id="cyc"></td></tr>
 <tr><td>Kod statusu</td><td id="code"></td></tr><tr><td>Błąd BMS</td><td id="err"></td></tr>
 <tr><td>Blokada ładowarki</td><td id="lock"></td></tr><tr><td>Napięcie</td><td id="pack"></td></tr>
+<tr><td>Naładowanie (szac.)</td><td id="soc"></td></tr>
 <tr><td>Temperatury</td><td id="temp"></td></tr>
 <tr><td>Nadmierne rozładowania</td><td id="od"></td></tr><tr><td>Przeciążenia</td><td id="ol"></td></tr>
 </table><div id="cells"></div></div>
 <div class="card" id="why" hidden><b>Dlaczego i co zrobić</b><ul id="whyl" style="padding-left:18px;margin:8px 0 0"></ul></div>
 <button id="rd" onclick="act('read')">Odczytaj</button>
 <button id="rs" class="red" onclick="if(confirm('Skasować błąd BMS? Tylko przy dobrych ogniwach.'))act('reset')">Kasuj błąd BMS</button>
-<p><small>Odczyt trwa kilka sekund. Po kasowaniu wyjmij i włóż baterię do ładowarki.</small></p>
+<p><small>Odczyt trwa kilka sekund. Po kasowaniu wyjmij i włóż baterię do ładowarki.<br>
+Naładowanie jest szacowane z napięć ogniw – wiarygodne tylko w spoczynku (nie w trakcie ładowania ani pracy).</small></p>
 <div class="card"><b>Podgląd: ładowarka ↔ bateria</b><div id="snl"><small>Brak odczytu danych przez ładowarkę</small></div>
 <div id="snf" style="font-family:monospace;font-size:12px;word-break:break-all;margin-top:8px"></div><small id="snw"></small></div>
 <script>
@@ -521,10 +523,18 @@ $('err').textContent=d.bmsError?'TAK (kod '+d.errNib+')':'nie';$('lock').textCon
 $('od').textContent=d.od+' %';$('ol').textContent=d.ol+' %';
 $('pack').textContent=d.pack?(d.pack/1000).toFixed(2)+' V'+(d.cells?(d.cells.length==4?' (14,4 V, 4 ogniwa)':' (18 V, 5 ogniw)'):''):'–';
 $('temp').textContent=d.t1!==undefined?d.t1+' / '+d.t2+' °C':'–';
+$('soc').innerHTML=socTxt(d.cells);
 let h='';if(d.cells){const mn=Math.min(...d.cells),mx=Math.max(...d.cells);
 d.cells.forEach((v,i)=>{const p=Math.max(0,Math.min(100,(v-3000)/12));
 h+=`<div class="cell"><span>${i+1}</span><div class="bar"><i style="width:${p}%;background:${v<3000?'#ef5350':'#4caf50'}"></i></div><span>${(v/1000).toFixed(3)} V</span></div>`});
 h+=`<small>Różnica ogniw: ${mx-mn} mV</small>`}$('cells').innerHTML=h;why(d)}
+const OCV=[[3300,0],[3500,5],[3610,10],[3670,20],[3710,30],[3750,40],[3790,50],[3850,60],[3920,70],[4000,80],[4100,90],[4200,100]];
+function soc(c){if(!c||!c.length)return null;const v=c.reduce((a,b)=>a+b,0)/c.length;
+if(v<=OCV[0][0])return 0;if(v>=4200)return 100;
+for(let i=1;i<OCV.length;i++)if(v<=OCV[i][0]){const[a,pa]=OCV[i-1],[b,pb]=OCV[i];return Math.round(pa+(v-a)*(pb-pa)/(b-a))}return 100}
+function socTxt(c){const p=soc(c);if(p===null)return '–';
+const col=p<20?'#ef5350':(p<50?'#ffb300':'#4caf50');
+return `<span style="display:inline-flex;align-items:center;gap:6px"><span style="width:60px;height:8px;background:#333;border-radius:4px;display:inline-block"><i style="display:block;height:100%;width:${p}%;background:${col};border-radius:4px"></i></span>~${p} %</span>`}
 function why(d){const L=[];const add=(t,a)=>L.push(`<li style="margin-bottom:8px">${t}<br><small>➜ ${a}</small></li>`);
 if(d.result==2){add('Reseter nie dostaje odpowiedzi z baterii.','Sprawdź, czy bateria jest dobrze wsunięta, styki są czyste, a przewody DATA i ENABLE podłączone. Spróbuj ponownie.')}
 if(d.result==3){add('To starszy typ BMS (F0513) – reseter potrafi go tylko odczytać.','Kasowanie błędów dla tego typu nie jest obsługiwane.')}
@@ -548,7 +558,7 @@ if(!L.length&&d.result==4)add('Bateria jest sprawna i nie jest zablokowana.','Ni
 $('why').hidden=!L.length;$('whyl').innerHTML=L.join('')}
 fetch('/api/last').then(r=>r.json()).then(d=>{if(d.valid)show(d)});
 async function sniff(){try{const d=await(await fetch('/api/sniff')).json();
-if(d.cells){$('snl').innerHTML=`<small>${d.liveAge} s temu</small><br>${(d.pack/1000).toFixed(2)} V · `+d.cells.map(v=>(v/1000).toFixed(3)).join(' / ')+` V<br>${d.t1} / ${d.t2} °C`}
+if(d.cells){$('snl').innerHTML=`<small>${d.liveAge} s temu</small><br>${socTxt(d.cells)}<br>${(d.pack/1000).toFixed(2)} V · `+d.cells.map(v=>(v/1000).toFixed(3)).join(' / ')+` V<br>${d.t1} / ${d.t2} °C`}
 $('snf').innerHTML=d.frames.slice().reverse().map(f=>`<div>[${f.age}s] ${f.hex}</div>`).join('')||'<small>Brak transmisji</small>';
 $('snw').textContent=`impulsy: ${d.minW}–${d.maxW} µs`}catch(e){}}
 setInterval(sniff,2000);sniff();
