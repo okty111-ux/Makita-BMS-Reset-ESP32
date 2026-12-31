@@ -33,6 +33,7 @@
 */
 
 #include "driver/gpio.h"
+#include "esp_idf_version.h"
 #include "soc/soc_caps.h"
 #include "esp_sleep.h"
 #if !CONFIG_IDF_TARGET_ESP32C3
@@ -587,7 +588,11 @@ static void goSleep() {
 #if CONFIG_IDF_TARGET_ESP32C3
   gpio_pullup_en((gpio_num_t)PIN_BUTTON);
   gpio_pulldown_dis((gpio_num_t)PIN_BUTTON);
+#if ESP_IDF_VERSION_MAJOR >= 6
+  esp_sleep_enable_gpio_wakeup_on_hp_periph_powerdown(1ULL << PIN_BUTTON, ESP_GPIO_WAKEUP_GPIO_LOW);
+#else
   esp_deep_sleep_enable_gpio_wakeup(1ULL << PIN_BUTTON, ESP_GPIO_WAKEUP_GPIO_LOW);
+#endif
 #else
   rtc_gpio_pullup_en((gpio_num_t)PIN_BUTTON);
   rtc_gpio_pulldown_dis((gpio_num_t)PIN_BUTTON);
