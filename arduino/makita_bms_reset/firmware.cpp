@@ -438,6 +438,10 @@ static Result runProcedure(bool doReset) {
 // ---------- WIFI (dlugie przytrzymanie przycisku) ----------
 #include <WiFi.h>
 #include <WebServer.h>
+#include <ESPmDNS.h>
+#include <Preferences.h>
+
+#define MDNS_NAME      "makita"            // strona: http://makita.local
 
 #define WIFI_SSID      "Makita-Reset"
 #define WIFI_PASS      "makita123"         // min. 8 znakow - zmien na swoje
@@ -562,12 +566,51 @@ if(d.cells){$('snl').innerHTML=`<small>${d.liveAge} s temu</small><br>${socTxt(d
 $('snf').innerHTML=d.frames.slice().reverse().map(f=>`<div>[${f.age}s] ${f.hex}</div>`).join('')||'<small>Brak transmisji</small>';
 $('snw').textContent=`impulsy: ${d.minW}–${d.maxW} µs`}catch(e){}}
 setInterval(sniff,2000);sniff();
-</script></body></html>)HTML";
+</script>
+<p style="text-align:center;margin-top:20px"><a href="/wifi" style="color:#4db6ac">Ustawienia Wi-Fi</a></p>
+<p style="text-align:center"><small>przygotował Okty</small></p>
+</body></html>)HTML";
+
+static const char WIFI_PAGE[] PROGMEM = R"HTML(<!DOCTYPE html><html lang="pl"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>Wi-Fi – Makita Reset</title>
+<style>body{font-family:sans-serif;margin:0;padding:16px;background:#111;color:#eee}h1{font-size:20px}
+.card{background:#1e1e1e;border-radius:12px;padding:14px;margin-bottom:12px}label{display:block;margin:10px 0 4px}
+input{width:100%;box-sizing:border-box;padding:12px;border-radius:8px;border:1px solid #444;background:#2a2a2a;color:#eee;font-size:16px}
+button{width:100%;padding:14px;font-size:16px;border:0;border-radius:10px;margin-top:12px;color:#fff;background:#00897b}
+button.gray{background:#555}a{color:#4db6ac}small{color:#999}</style></head><body>
+<h1>Ustawienia Wi-Fi</h1>
+<div class="card" id="st">Sprawdzam…</div>
+<div class="card"><b>Połącz z siecią domową</b>
+<form method="POST" action="/api/wifi"><label>Nazwa sieci (SSID)</label><input name="ssid" required maxlength="32">
+<label>Hasło</label><input name="pass" type="password" maxlength="64">
+<button>Zapisz i uruchom ponownie</button></form>
+<small>Po połączeniu strona będzie dostępna w sieci domowej pod adresem <b>http://makita.local</b>
+albo pod adresem IP pokazanym wyżej. Sieć „Makita-Reset” działa dalej jako zapasowa.</small></div>
+<form method="POST" action="/api/wifi/clear"><button class="gray">Zapomnij sieć domową</button></form>
+<p><a href="/">← Wróć</a></p><p style="text-align:center"><small>przygotował Okty</small></p>
+<script>fetch('/api/net').then(r=>r.json()).then(n=>{document.getElementById('st').innerHTML=
+n.ssid?(n.connected?`Połączono z <b>${n.ssid}</b><br>IP: <b>${n.ip}</b><br>Adres: <b>http://makita.local</b>`
+:`Zapisana sieć <b>${n.ssid}</b> – brak połączenia (złe hasło albo za daleko)`)
+:'Brak zapisanej sieci domowej – działa tylko sieć „Makita-Reset” (192.168.4.1).'})</script>
+</body></html>)HTML";
+
+static String homeSsid, homePass;
 
 static void wifiMode() {
   Serial.println("Tryb WiFi: " WIFI_SSID " / " WIFI_PASS " -> http://192.168.4.1");
-  WiFi.mode(WIFI_AP);
+  {
+    Preferences pr; pr.begin("wifi", true);
+    homeSsid = pr.getString("ssid", ""); homePass = pr.getString("pass", "");
+    pr.end();
+  }
+  WiFi.setHostname("makita-reset");
+  WiFi.mode(homeSsid.length() ? WIFI_AP_STA : WIFI_AP);
   WiFi.softAP(WIFI_SSID, WIFI_PASS);
+  if (homeSsid.length()) {
+    Serial.println("Lacze z siecia domowa: " + homeSsid);
+    WiFi.begin(homeSsid.c_str(), homePass.c_str());
+  }
+  if (MDNS.begin(MDNS_NAME)) MDNS.addService("http", "tcp", 80);
 #if CONFIG_IDF_TARGET_ESP32C3
   WiFi.setTxPower(WIFI_POWER_8_5dBm);   // C3 Super Mini: znana poprawka na slaba antene/zasilanie
 #endif
@@ -576,6 +619,31 @@ static void wifiMode() {
   server.on("/api/read", []() {
     runProcedure(false); lastUse = millis();
     server.send(200, "application/json", jsonBattery());
+  });
+  server.on("/wifi", []() { lastUse = millis(); server.send_P(200, "text/html; charset=utf-8", WIFI_PAGE); });
+  server.on("/api/net", []() {
+    lastUse = millis();
+    bool c = WiFi.status() == WL_CONNECTED;
+    String j = "{\"ssid\":\"" + homeSsid + "\",\"connected\":" + (c ? "true" : "false") +
+               ",\"ip\":\"" + (c ? WiFi.localIP().toString() : String("")) + "\"}";
+    server.send(200, "application/json", j);
+  });
+  server.on("/api/wifi", HTTP_POST, []() {
+    Preferences pr; pr.begin("wifi", false);
+    pr.putString("ssid", server.arg("ssid")); pr.putString("pass", server.arg("pass"));
+    pr.end();
+    server.send(200, "text/html; charset=utf-8",
+      "<meta charset=utf-8><body style='font-family:sans-serif;background:#111;color:#eee;padding:16px'>"
+      "Zapisano. Reseter uruchamia się ponownie – za chwilę otwórz <b>http://makita.local</b> w sieci domowej "
+      "albo połącz się ponownie z „Makita-Reset”.</body>");
+    delay(1500); ESP.restart();
+  });
+  server.on("/api/wifi/clear", HTTP_POST, []() {
+    Preferences pr; pr.begin("wifi", false); pr.clear(); pr.end();
+    server.send(200, "text/html; charset=utf-8",
+      "<meta charset=utf-8><body style='font-family:sans-serif;background:#111;color:#eee;padding:16px'>"
+      "Sieć domowa usunięta. Reseter uruchamia się ponownie.</body>");
+    delay(1500); ESP.restart();
   });
   server.on("/api/sniff", []() { lastUse = millis(); server.send(200, "application/json", jsonSniff()); });
   server.on("/api/reset", HTTP_POST, []() {
