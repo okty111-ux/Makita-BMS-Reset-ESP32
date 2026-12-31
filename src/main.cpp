@@ -16,7 +16,8 @@
     - przytrzymanie przycisku 2 s (obie diody sie zapala): WiFi "Makita-Reset", strona 192.168.4.1
       (odczyt i kasowanie z telefonu, podglad transmisji ladowarka<->bateria);
       WiFi gasnie po 5 min bez uzycia lub po wcisnieciu przycisku
-    - ALWAYS_ON (zasilanie z ladowarki): WiFi i podsluch stale, przycisk = kasowanie
+    - ALWAYS_ON (domyslnie): po wlozeniu baterii diagnoza, potem WiFi i podsluch caly czas,
+      krotki przycisk = kasowanie (ESP32 nie zasypia)
     - potem przekaznik oddaje linie ladowarce, ESP32 zasypia
 
   Diody (5 s):
@@ -71,9 +72,12 @@
 
 // PODSLUCH transmisji bateria <-> ladowarka (PIN_SNIFF przez dzielnik 22k/33k z DATA baterii).
 // Dziala, gdy ESP32 nie spi: w trybie WiFi albo stale przy ALWAYS_ON.
-// ALWAYS_ON true = ESP32 zasilany stale z ladowarki: nie zasypia, WiFi stale wlaczone,
-// podsluch caly czas. Przy zasilaniu z baterii zostaw false.
-#define ALWAYS_ON   false
+// ALWAYS_ON true = po wlozeniu baterii ESP32 robi diagnoze i NIE zasypia: WiFi "Makita-Reset"
+// dziala caly czas (stan baterii na 192.168.4.1), podsluch caly czas, krotki przycisk = kasowanie.
+// Pobor ok. 80-100 mA z baterii -> 7805 potrzebuje radiatora (albo MP1584),
+// a bateria zostawiona w odlaczonej ladowarce bedzie sie powoli rozladowywac.
+// false = tryb oszczedny: diagnoza, sen, WiFi tylko po przytrzymaniu przycisku 2 s.
+#define ALWAYS_ON   true
 // Granica dlugosci impulsu niskiego: krocej = bit 1, dluzej = bit 0 (do kalibracji, patrz /api/sniff)
 #define SNIFF_BIT_THRESHOLD_US  35
 #define SNIFF_RESET_US          400
@@ -618,10 +622,11 @@ void setup() {
   mw.begin();
   sniffBegin();
 
-  if (ALWAYS_ON) {                                      // zasilanie stale z ladowarki
+  if (ALWAYS_ON) {                                      // bez usypiania
     leds(1, 1); delay(300); leds(0, 0);
     Serial.println("Reseter BMS Makita - tryb staly (WiFi + podsluch)");
-    wifiMode();                                         // nie wraca
+    if (AUTO_DIAG) { delay(500); showResult(runProcedure(false)); }
+    wifiMode();                                         // nie wraca; przycisk = kasowanie
   }
 
 #if CONFIG_IDF_TARGET_ESP32C3

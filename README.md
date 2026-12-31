@@ -17,6 +17,14 @@ Pełny schemat w A3:
   (każde 3,0–4,25 V, różnica ≤ 0,1 V, temperatura −10…60 °C).
 - Potem przekaźnik oddaje linie ładowarce, a ESP32 przechodzi w głęboki sen.
 
+## Tryb pracy
+
+Domyślnie (`ALWAYS_ON true`): po włożeniu baterii ESP32 robi diagnozę i **nie zasypia** –
+WiFi „Makita-Reset” działa cały czas, krótkie wciśnięcie przycisku kasuje błąd.
+Pobór ok. 80–100 mA z baterii: 7805 potrzebuje radiatora (lepiej MP1584), a bateria
+zostawiona w odłączonej ładowarce będzie się powoli rozładowywać.
+`ALWAYS_ON false` = tryb oszczędny opisany niżej.
+
 ## Obsługa z telefonu (WiFi)
 
 1. Przytrzymaj przycisk **2 s**, aż zapalą się obie diody, i puść.
