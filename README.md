@@ -5,7 +5,9 @@ Działa na ESP32 D1 mini.
 
 ![Schemat](docs/schemat.png)
 
-Pełny schemat w A3: [docs/schemat_reseter_makita.pdf](docs/schemat_reseter_makita.pdf)
+Pełny schemat w A3:
+- ESP32 D1 mini: [docs/schemat_reseter_makita.pdf](docs/schemat_reseter_makita.pdf)
+- ESP32-C3 Super Mini: [docs/schemat_reseter_makita_c3.pdf](docs/schemat_reseter_makita_c3.pdf)
 
 ## Jak działa
 
