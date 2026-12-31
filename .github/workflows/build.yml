@@ -38,8 +38,7 @@ jobs:
 
       - name: Scalenie w jeden plik (flash od 0x0)
         run: |
-          FW=~/.platformio/packages/framework-arduinoespressif32
-          BOOTAPP=$(find $FW -name boot_app0.bin | head -n1)
+          BOOTAPP=$(find ~/.platformio/packages -name boot_app0.bin | head -n1)
           mkdir -p out
           B=.pio/build/d1_mini32
           cp $B/firmware.bin out/makita-bms-reset-d1mini-app.bin
