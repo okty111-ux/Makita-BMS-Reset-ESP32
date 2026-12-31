@@ -1,6 +1,6 @@
 #include <Arduino.h>
 /*
-  Reseter BMS Makita LXT (BL1830 / BL1830B) wbudowany w ladowarke
+  Reseter BMS Makita LXT 18 V (BL18xx) i 14,4 V (BL14xx) wbudowany w ladowarke
   Plytki: ESP32 D1 Mini (Arduino IDE: "ESP32 Dev Module")
           ESP32-C3 Super Mini (Arduino IDE: "ESP32C3 Dev Module", USB CDC On Boot: Enabled)
   Bez zewnetrznych bibliotek.
@@ -186,6 +186,7 @@ struct Battery {
   uint8_t errNib = 0;           // kod bledu BMS (nybble 40); 0xF = BMS uznal baterie za uszkodzona
   uint8_t odPct = 0, olPct = 0; // liczniki zuzycia: nadmierne rozladowania / przeciazenia
   uint16_t packMv = 0, cellMv[5] = {0};
+  uint8_t cellCount = 5;        // 5 = 18 V (BL18xx), 4 = 14,4 V (BL14xx)
   float   t1 = NAN, t2 = NAN;
 };
 
@@ -222,9 +223,11 @@ static bool readLive(Battery &b) {
   if (!b.liveOk) return false;
   b.packMv = le16(p, 0);
   for (uint8_t i = 0; i < 5; i++) b.cellMv[i] = le16(p, 2 + 2 * i);
+  // baterie 14,4 V (BL1415, BL1430...) maja 4 ogniwa - piaty odczyt jest wtedy ~0
+  b.cellCount = (b.cellMv[4] < 1000 && b.cellMv[3] >= 1000) ? 4 : 5;
   b.t1 = le16(p, 14) / 10.0f - 273.15f;   // 1/10 K
   b.t2 = le16(p, 16) / 10.0f - 273.15f;
-  for (uint8_t i = 0; i < 5; i++) if (b.cellMv[i] > 5000) { b.liveOk = false; return false; }
+  for (uint8_t i = 0; i < b.cellCount; i++) if (b.cellMv[i] > 5000) { b.liveOk = false; return false; }
   return true;
 }
 
@@ -237,7 +240,8 @@ static void printBattery(const Battery &b) {
                 b.bmsError ? "TAK" : "nie", b.lockCauses ? "TAK" : "nie", b.lockCauses);
   if (b.liveOk) {
     Serial.printf("Bateria: %u mV\n", b.packMv);
-    for (uint8_t i = 0; i < 5; i++) Serial.printf("  Ogniwo %u: %u mV\n", i + 1, b.cellMv[i]);
+    Serial.printf("Bateria %s V (%u ogniwa)\n", b.cellCount == 4 ? "14,4" : "18", b.cellCount);
+    for (uint8_t i = 0; i < b.cellCount; i++) Serial.printf("  Ogniwo %u: %u mV\n", i + 1, b.cellMv[i]);
     Serial.printf("Temperatury: %.1f C / %.1f C\n", b.t1, b.t2);
   }
 }
@@ -245,7 +249,7 @@ static void printBattery(const Battery &b) {
 static bool healthOk(const Battery &b) {
   if (!b.liveOk) return false;
   uint16_t mn = 0xFFFF, mx = 0;
-  for (uint8_t i = 0; i < 5; i++) { mn = min(mn, b.cellMv[i]); mx = max(mx, b.cellMv[i]); }
+  for (uint8_t i = 0; i < b.cellCount; i++) { mn = min(mn, b.cellMv[i]); mx = max(mx, b.cellMv[i]); }
   bool cells = mn >= MIN_CELL_MV && mx <= MAX_CELL_MV && (mx - mn) <= MAX_DIFF_MV;
   bool temps = b.t1 > MIN_TEMP_C && b.t1 < MAX_TEMP_C && b.t2 > MIN_TEMP_C && b.t2 < MAX_TEMP_C;
   Serial.printf("Roznica ogniw: %u mV  -> ogniwa %s, temperatura %s\n",
@@ -320,6 +324,7 @@ static void snFinishFrame() {
     const uint8_t *p = snCur.data + 5;
     snLive.packMv = le16(p, 0);
     for (uint8_t i = 0; i < 5; i++) snLive.cellMv[i] = le16(p, 2 + 2 * i);
+    snLive.cellCount = (snLive.cellMv[4] < 1000 && snLive.cellMv[3] >= 1000) ? 4 : 5;
     snLive.t1 = le16(p, 14) / 10.0f - 273.15f;
     snLive.t2 = le16(p, 16) / 10.0f - 273.15f;
     snLiveValid = true; snLiveMs = millis();
@@ -364,7 +369,7 @@ static String jsonSniff() {
   s += "],\"minW\":" + String(snMinW == 0xFFFFFFFF ? 0 : snMinW) + ",\"maxW\":" + String(snMaxW);
   if (snLiveValid) {
     s += ",\"liveAge\":" + String((millis() - snLiveMs) / 1000) + ",\"pack\":" + String(snLive.packMv) + ",\"cells\":[";
-    for (uint8_t i = 0; i < 5; i++) { if (i) s += ","; s += String(snLive.cellMv[i]); }
+    for (uint8_t i = 0; i < snLive.cellCount; i++) { if (i) s += ","; s += String(snLive.cellMv[i]); }
     s += "],\"t1\":" + String(snLive.t1, 1) + ",\"t2\":" + String(snLive.t2, 1);
   }
   return s + "}";
@@ -465,7 +470,7 @@ static String jsonBattery() {
   }
   if (lastValid && b.liveOk) {
     s += ",\"pack\":" + String(b.packMv) + ",\"cells\":[";
-    for (uint8_t i = 0; i < 5; i++) { if (i) s += ","; s += String(b.cellMv[i]); }
+    for (uint8_t i = 0; i < b.cellCount; i++) { if (i) s += ","; s += String(b.cellMv[i]); }
     s += "],\"t1\":" + String(b.t1, 1) + ",\"t2\":" + String(b.t2, 1);
   }
   return s + "}";
@@ -508,7 +513,7 @@ if(!d.rom){$('info').hidden=true;why(d);return}$('info').hidden=false;
 $('date').textContent=d.date;$('cyc').textContent=d.cycles;$('code').textContent=d.status;
 $('err').textContent=d.bmsError?'TAK (kod '+d.errNib+')':'nie';$('lock').textContent=d.chargerLock?'TAK':'nie';
 $('od').textContent=d.od+' %';$('ol').textContent=d.ol+' %';
-$('pack').textContent=d.pack?(d.pack/1000).toFixed(2)+' V':'–';
+$('pack').textContent=d.pack?(d.pack/1000).toFixed(2)+' V'+(d.cells?(d.cells.length==4?' (14,4 V, 4 ogniwa)':' (18 V, 5 ogniw)'):''):'–';
 $('temp').textContent=d.t1!==undefined?d.t1+' / '+d.t2+' °C':'–';
 let h='';if(d.cells){const mn=Math.min(...d.cells),mx=Math.max(...d.cells);
 d.cells.forEach((v,i)=>{const p=Math.max(0,Math.min(100,(v-3000)/12));

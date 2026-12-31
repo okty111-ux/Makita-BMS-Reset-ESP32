@@ -1,6 +1,6 @@
 # Makita BMS Reset ESP32
 
-Reseter BMS do akumulatorów Makita LXT 18V (BL1830 / BL1830B), wbudowany w ładowarkę.
+Reseter BMS do akumulatorów Makita LXT 18 V (BL18xx) i 14,4 V (BL1415, BL1430…), wbudowany w ładowarkę.
 Działa na ESP32 D1 mini.
 
 ![Schemat](docs/schemat.png)
@@ -63,7 +63,9 @@ Uruchom workflow ręcznie i wpisz numer wersji, żeby powstało wydanie z plikam
 Wgrywanie przez przeglądarkę: https://espressif.github.io/esptool-js/
 
 Lokalnie: `pio run -e d1_mini32 -t upload`
-albo Arduino IDE (płytka „ESP32 Dev Module”, biblioteka OneWire) – skopiuj `src/main.cpp`.
+albo Arduino IDE: otwórz `arduino/makita_bms_reset/makita_bms_reset.ino` (program jest w zakładce
+`firmware.cpp`). Płytka „ESP32 Dev Module” (D1 mini) lub „ESP32C3 Dev Module” z „USB CDC On Boot: Enabled”
+(C3 Super Mini). Pakiet esp32 od Espressif w wersji 3.0+.
 
 ## Ustawienia w kodzie
 

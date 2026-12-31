@@ -33,6 +33,9 @@ jobs:
       - name: Instalacja PlatformIO
         run: pip install --upgrade platformio "esptool<5"
 
+      - name: Szkic Arduino IDE zgodny z src/main.cpp
+        run: cmp src/main.cpp arduino/makita_bms_reset/firmware.cpp
+
       - name: Kompilacja (ESP32 D1 mini i ESP32-C3 Super Mini)
         run: pio run
 
