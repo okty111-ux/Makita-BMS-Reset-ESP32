@@ -1,7 +1,8 @@
 #include <Arduino.h>
 /*
   Reseter BMS Makita LXT (BL1830 / BL1830B) wbudowany w ladowarke
-  Plytka: ESP32 D1 Mini (ESP32-WROOM-32) - w Arduino IDE "ESP32 Dev Module"
+  Plytki: ESP32 D1 Mini (Arduino IDE: "ESP32 Dev Module")
+          ESP32-C3 Super Mini (Arduino IDE: "ESP32C3 Dev Module", USB CDC On Boot: Enabled)
   Bez zewnetrznych bibliotek.
 
   Protokol i mapa ramki na podstawie projektow spolecznosci:
@@ -33,15 +34,31 @@
 
 #include "driver/gpio.h"
 #include "esp_sleep.h"
+#if !CONFIG_IDF_TARGET_ESP32C3
 #include "driver/rtc_io.h"
+#endif
 
+// ---------- PINY (ESP32 D1 Mini) ----------
+#if CONFIG_IDF_TARGET_ESP32C3
+// ---------- PINY (ESP32-C3 Super Mini) ----------
+// Omijamy GPIO2/8/9 (piny startowe; 8 = niebieska dioda, 9 = przycisk BOOT).
+#define PIN_OW       6   // DATA baterii (przez BSS138/BS170)
+#define PIN_EN       7   // ENABLE baterii (przez BSS138/BS170)
+#define PIN_RELAY   10   // przekaznik (przez BC337)
+#define PIN_BUTTON   3   // przycisk do GND (GPIO0-5 budza z glebokiego snu)
+#define PIN_LED_G    0
+#define PIN_LED_R    1
+#define PIN_SNIFF    4   // podsluch DATA (dzielnik 22k/33k)
+#else
 // ---------- PINY (ESP32 D1 Mini) ----------
 #define PIN_OW      16   // DATA baterii (przez BSS138/BS170)
 #define PIN_EN      17   // ENABLE baterii (przez BSS138/BS170)
-#define PIN_RELAY   26   // przekaznik (przez BC547)
+#define PIN_RELAY   26   // przekaznik (przez BC337)
 #define PIN_BUTTON  27   // przycisk do GND
 #define PIN_LED_G   32
 #define PIN_LED_R   33
+#define PIN_SNIFF   34   // podsluch DATA (dzielnik 22k/33k), tylko wejscie
+#endif
 
 // Gotowy modul przekaznika sterowany stanem niskim -> zmien na LOW
 #define RELAY_ON    HIGH
@@ -50,9 +67,8 @@
 // Diagnoza po wlozeniu baterii. Jesli ladowarka po niej zglasza blad - ustaw false.
 #define AUTO_DIAG   true
 
-// PODSLUCH transmisji bateria <-> ladowarka (wejscie IO34 przez dzielnik 22k/33k z DATA baterii).
+// PODSLUCH transmisji bateria <-> ladowarka (PIN_SNIFF przez dzielnik 22k/33k z DATA baterii).
 // Dziala, gdy ESP32 nie spi: w trybie WiFi albo stale przy ALWAYS_ON.
-#define PIN_SNIFF   34
 // ALWAYS_ON true = ESP32 zasilany stale z ladowarki: nie zasypia, WiFi stale wlaczone,
 // podsluch caly czas. Przy zasilaniu z baterii zostaw false.
 #define ALWAYS_ON   false
@@ -529,6 +545,9 @@ static void wifiMode() {
   Serial.println("Tryb WiFi: " WIFI_SSID " / " WIFI_PASS " -> http://192.168.4.1");
   WiFi.mode(WIFI_AP);
   WiFi.softAP(WIFI_SSID, WIFI_PASS);
+#if CONFIG_IDF_TARGET_ESP32C3
+  WiFi.setTxPower(WIFI_POWER_8_5dBm);   // C3 Super Mini: znana poprawka na slaba antene/zasilanie
+#endif
   server.on("/", []() { lastUse = millis(); server.send_P(200, "text/html; charset=utf-8", PAGE); });
   server.on("/api/last", []() { lastUse = millis(); server.send(200, "application/json", jsonBattery()); });
   server.on("/api/read", []() {
@@ -564,9 +583,15 @@ static void wifiMode() {
 static void goSleep() {
   Serial.println("Uspienie - czekam na przycisk");
   Serial.flush();
+#if CONFIG_IDF_TARGET_ESP32C3
+  gpio_pullup_en((gpio_num_t)PIN_BUTTON);
+  gpio_pulldown_dis((gpio_num_t)PIN_BUTTON);
+  esp_deep_sleep_enable_gpio_wakeup(1ULL << PIN_BUTTON, ESP_GPIO_WAKEUP_GPIO_LOW);
+#else
   rtc_gpio_pullup_en((gpio_num_t)PIN_BUTTON);
   rtc_gpio_pulldown_dis((gpio_num_t)PIN_BUTTON);
   esp_sleep_enable_ext0_wakeup((gpio_num_t)PIN_BUTTON, 0);
+#endif
   esp_deep_sleep_start();
 }
 
@@ -588,7 +613,11 @@ void setup() {
     wifiMode();                                         // nie wraca
   }
 
+#if CONFIG_IDF_TARGET_ESP32C3
+  if (esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_GPIO) {
+#else
   if (esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_EXT0) {
+#endif
     unsigned long t0 = millis();
     bool wifi = false;
     while (digitalRead(PIN_BUTTON) == LOW) {             // jak dlugo trzymany?
