@@ -33,6 +33,7 @@
 */
 
 #include "driver/gpio.h"
+#include "soc/soc_caps.h"
 #include "esp_sleep.h"
 #if !CONFIG_IDF_TARGET_ESP32C3
 #include "driver/rtc_io.h"
