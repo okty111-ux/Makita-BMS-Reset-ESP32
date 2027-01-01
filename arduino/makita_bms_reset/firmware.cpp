@@ -3,6 +3,8 @@
   Reseter BMS Makita LXT 18 V (BL18xx) i 14,4 V (BL14xx) wbudowany w ladowarke
   Plytki: ESP32 D1 Mini (Arduino IDE: "ESP32 Dev Module")
           ESP32-C3 Super Mini (Arduino IDE: "ESP32C3 Dev Module", USB CDC On Boot: Enabled)
+  Arduino IDE: Narzedzia -> Partition Scheme -> "Minimal SPIFFS (1.9MB APP with OTA/190KB SPIFFS)"
+          (inaczej aktualizacja z GitHuba zglosi "za malo miejsca")
   Bez zewnetrznych bibliotek.
 
   Protokol i mapa ramki na podstawie projektow spolecznosci:
@@ -483,6 +485,9 @@ static String ghUpdate() {
       "https://github.com/" GH_REPO "/releases/latest/download/" GH_ASSET);
   if (r == HTTP_UPDATE_OK) return "OK";
   if (r == HTTP_UPDATE_NO_UPDATES) return "Brak aktualizacji";
+  if (httpUpdate.getLastError() == HTTP_UE_TOO_LESS_SPACE)
+    return "Za mało miejsca na nową wersję. Wgraj raz program przez USB z układem partycji "
+           "„Minimal SPIFFS (1.9MB APP with OTA)” – potem aktualizacje z GitHuba zadziałają.";
   return "Błąd: " + httpUpdate.getLastErrorString();
 }
 

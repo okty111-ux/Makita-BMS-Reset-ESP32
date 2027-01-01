@@ -43,6 +43,8 @@ Przy włączonym WiFi ESP32 pobiera ok. 100–150 mA, więc stabilizator 7805 gr
   a sieć „Makita-Reset” zostaje jako zapasowa.
 - **Aktualizacja z GitHuba**: na tej samej stronie „Sprawdź aktualizację” → „Aktualizuj”.
   Reseter pobiera plik `*-app.bin` z najnowszego wydania (Releases).
+  Wymaga układu partycji **Minimal SPIFFS (1.9MB APP with OTA)** – w Arduino IDE ustaw go w
+  Narzędzia → Partition Scheme przed pierwszym wgraniem przez USB.
   Nowe wydanie: Actions → „Kompilacja i wydanie” → Run workflow → numer wersji (np. 1.0.1).
 
 ## Podgląd transmisji ładowarka ↔ bateria
